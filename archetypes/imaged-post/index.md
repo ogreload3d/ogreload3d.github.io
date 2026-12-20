@@ -21,11 +21,13 @@ tags = []
 # empty, scrapers get the summary above the more divider instead.
 description = ''
 # Social card image (og:image). First entry wins; a path in
-# static/ or a file next to this post. Empty = first
+# static/ or a file next to this post. 1200x630, under
+# 100 KB. Empty = first
 # title-image below, else the site favicon.
 images = []
 # Images live in this folder, next to index.md. List file
 # names here; shown under the summary on homepage and post page.
+# 800x450 (16:9), under 100 KB, is the house size.
 # Alt text comes from the post title; use the img shortcode
 # in the body when an image needs a real caption/alt.
 title-images = []

@@ -12,11 +12,34 @@
     {{ end }}
     <div id="content">
         <aside id="sidebar">
-            <div id="avatar">
+            {{/* Profile picture, set in hugo.toml under
+                 [params.avatar]: path (in static/), alt, and the
+                 display width/height in px. Ship the file at
+                 twice the display size so it stays crisp on
+                 retina phones, and keep it under 100 KB.
+                 No [params.avatar]? The old sidebar icon-path
+                 still works as a fallback. */}}
+            {{ $avatar := .Site.Params.avatar }}
+            {{ $avatarPath := "" }}{{ $avatarAlt := printf "%s portrait" .Site.Title }}
+            {{ $avatarW := 160 }}{{ $avatarH := 160 }}
+            {{ with $avatar }}
+                {{ $avatarPath = .path | default "" }}
+                {{ $avatarAlt = .alt | default $avatarAlt }}
+                {{ $avatarW = .width | default $avatarW }}
+                {{ $avatarH = .height | default $avatarW }}
+            {{ end }}
+            {{ if not $avatarPath }}
                 {{ with .Site.GetPage "section" "/sidebar/_index.md" }}
-                <img src="{{ index .Params "icon-path" }}" alt="{{ .Site.Title }} portrait">
+                {{ $avatarPath = index .Params "icon-path" | default "" }}
                 {{ end }}
+            {{ end }}
+            {{ with $avatarPath }}
+            <div id="avatar">
+                <img src="{{ strings.TrimPrefix "/" . | relURL }}" alt="{{ $avatarAlt }}"
+                     width="{{ $avatarW }}" height="{{ $avatarH }}"
+                     style="width: {{ $avatarW }}px">
             </div>
+            {{ end }}
 
             {{/* Bio and basic-info are each optional, in any
                  combination: keep both files, either one, or
@@ -107,10 +130,11 @@
                 {{ with index $page.Params "title-images" }}
                 <div class="photosetx2">
                     {{ range first 2 . }}
+                    {{/* Bundle file next to the post, else a
+                         static/ path like /images/title-image.png. */}}
                     {{ $img := $page.Resources.GetMatch . }}
-                    {{ if $img }}
-                        <a href="{{ $img.RelPermalink }}" target="_blank"><img src="{{ $img.RelPermalink }}" alt="{{ $page.Title }}"></a>
-                    {{ end }}
+                    {{ $src := . }}{{ if $img }}{{ $src = $img.RelPermalink }}{{ end }}
+                        <a href="{{ $src }}" target="_blank"><img src="{{ $src }}" alt="{{ $page.Title }}"></a>
                     {{ end }}
                 </div>
                 {{ end }}

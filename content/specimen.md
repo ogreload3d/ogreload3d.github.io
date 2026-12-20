@@ -384,7 +384,7 @@ References, credits and other information.
 
 ## 12. Media shortcodes
 
-Two media shortcodes, both earning their keep.
+Two media shortcodes, both earning their keep. House sizes, all under 100 KB: profile picture 640x640 shown at 320x320 (`[params.avatar]` in `hugo.toml`), post title image 800x450, social card (`images` front matter) 1200x630, favicon square 512x512.
 
 ### `img` — a captioned figure, centred
 

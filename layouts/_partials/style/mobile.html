@@ -5,15 +5,20 @@
   }
 
   #sidebar {
-    width: 100%;
+    /* Same 1em side margins as main, so sidebar and posts
+       form one aligned column instead of sidebar flush to
+       the screen edge. Desktop layout is untouched. */
+    flex: 0 0 calc(100% - 2em);
+    margin: 0 1em 1em;
+    /* Inner text lines up with article text (main 1em +
+       article 1em = sidebar margin 1em + this padding). */
+    padding: 0 1em;
     display: flex;
     flex-wrap: wrap;
     justify-content: center;
     align-items: center;
     border: none;
     border-radius: 0;
-    margin-right: 0;
-    margin-bottom: 1em;
     border-radius: .3em;
 
     ul {
@@ -45,10 +50,9 @@
        #sidebar ul rule above makes lists flex rows, so say
        block again here. */
     >.contact-links {
-      /* Full width minus its own side margins, or the flex row
-         pushes it flush against (and past) the screen edge. */
-      flex: 1 0 calc(100% - 2em);
-      margin: 0 1em 0.5em;
+      /* Sidebar already carries the side margins. */
+      flex: 1 0 100%;
+      margin: 0 0 0.5em;
 
       ul {
         display: block;

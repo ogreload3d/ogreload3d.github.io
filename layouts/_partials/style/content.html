@@ -146,7 +146,8 @@ a {
 }
 
 #sidebar {
-  flex: 1 0 160px;
+  /* Wide enough for the 320px avatar plus its 1em margins. */
+  flex: 0 0 calc(320px + 2em);
   background-color: var(--color-surface);
   color: var(--color-header);
   height: fit-content;
@@ -163,6 +164,18 @@ a {
 
   #avatar {
     margin: 1em;
+    text-align: center;
+
+    img {
+      display: block;
+      margin: auto;
+      max-width: 100%;
+      /* Square display without stretching a portrait source:
+         crop the overflow, keeping the face at the top. */
+      aspect-ratio: 1 / 1;
+      object-fit: cover;
+      object-position: center top;
+    }
   }
 
   #bio {

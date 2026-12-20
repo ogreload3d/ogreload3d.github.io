@@ -5,12 +5,41 @@
   text-align: center;
   margin: .5rem 0;
 
-  ul {
+  /* Category buttons: equal cells that wrap to fit the sidebar
+     (two across at sidebar/phone width, more on a wide fold).
+     Flex rather than grid on purpose: a lone button on the last
+     row stretches full-width instead of sitting there as an
+     orphan, whatever the category count. */
+  ul.navigationlist {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .65rem;
     margin: 0;
-    padding: 0;
-    text-align: center;
-    justify-content: center;
+    padding: 0 1rem;
+    box-sizing: border-box;
 
+    li {
+      display: flex;
+      flex: 1 1 9rem;
+      margin: 0;
+    }
+
+    li a {
+      flex: 1;
+      align-items: center;
+      justify-content: center;
+      min-height: 3.25rem;
+      box-sizing: border-box;
+      margin: 0;
+      padding: .7rem .5rem;
+      font-family: var(--font-display);
+      text-align: center;
+    }
+
+    li a:focus-visible {
+      outline: 2px solid var(--color-accent);
+      outline-offset: 2px;
+    }
   }
 }
 
@@ -18,6 +47,7 @@
    Categories are structure, tags are serendipity. */
 .tag-row {
   margin-top: .6rem;
+  padding: 0 1rem;
   font-size: .85rem;
   text-align: center;
 

@@ -9,6 +9,6 @@ draft = true
 # scrapers then fall back to the page summary.
 description = ''
 # Social card image (og:image), first entry wins.
-# Empty = the site favicon.
+# 1200x630, under 100 KB. Empty = the site favicon.
 images = []
 +++

@@ -25,6 +25,17 @@ unsafe = true
   # delete the line and it defaults to "Read more".
   readMoreText = "Read more"
 
+  # Profile picture in the sidebar. path is in static/;
+  # width/height are the display size in px, so ship the
+  # file at twice that where possible and keep it under
+  # 100 KB. pfp2.png is 375x500, shown square at 320x320
+  # with object-fit cropping (no stretching).
+  [params.avatar]
+    path = "pfp2.png"
+    alt = "Erik, the dopagaki.party author"
+    width = 320
+    height = 500
+
 # Homepage posts per page (Hugo's own setting, not a theme param).
 [pagination]
   pagerSize = 10  # what the homepage actually showed before; the old posts-per-page param was silently ignored

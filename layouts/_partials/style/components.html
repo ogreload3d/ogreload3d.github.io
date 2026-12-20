@@ -9,8 +9,8 @@
 
 @media only screen and (max-width: 800px) {
   #sidebar > .categories {
-    flex: 1 0 calc(100% - 2em);
-    margin: 0.25em 1em 0.5em;
+    flex: 1 0 100%;
+    margin: 0.25em 0 0.5em;
     text-align: left;
   }
 
@@ -57,22 +57,16 @@
     outline-offset: 2px;
   }
 
-  /* Expanded buttons: same look, less padding, so opening the
-     fold does not shove the first post a full screen down. */
+  /* Expanded buttons keep the equal-cell layout from chrome.html;
+     the fold already has side margins, so no extra inset here,
+     and a little air underneath before the first post. */
   #sidebar .categories ul.navigationlist {
-    justify-content: flex-start;
-    gap: 0.4em;
     line-height: normal;
     padding: 0.25em 0 0.75em;
   }
 
-  #sidebar .categories ul.navigationlist li {
-    margin: 0;
-  }
-
-  #sidebar .categories ul.navigationlist li a {
-    margin: 0;
-    padding: 0.55em 0.8em;
+  #sidebar .categories .tag-row {
+    padding: 0 0 0.75em;
   }
 
   /* Above the fold is for the first post: shorter masthead and
