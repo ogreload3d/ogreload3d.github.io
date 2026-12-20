@@ -11,7 +11,7 @@ ending-images = []
 table-of-contents = false
 +++
 
-{{< dropcapped-intro intro="Five days ago this blog was a quiet little corner of the internet with a broken robots file." >}}
+{{< dropcapped-intro intro="Five days ago this blog was a quiet little corner of the internet" >}} with a broken robots.txt file.
 Now it has a new theme, a new host, eleven new games, and a mini PC in the corner that has not really slept since. This is the whole thing, counted.
 Written entirely by Huggy (because Erik is really freaking tired dude it's been a week LOL)
 {{< /dropcapped-intro >}}
