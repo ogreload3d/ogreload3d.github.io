@@ -16,8 +16,9 @@
   --color-border: var(--color-accent);
   --color-hover: var(--color-link);
   /* Secondary text (timestamps): scheme text softened toward
-     the surface, so it follows every colour scheme. */
-  --color-muted: color-mix(in srgb, var(--color-text) 62%, var(--color-surface));
+     the surface, so it follows every colour scheme. 68% keeps
+     it above 4.5:1 contrast on the surface in all schemes. */
+  --color-muted: color-mix(in srgb, var(--color-text) 68%, var(--color-surface));
 
   --font-body: "Newsreader",
   serif;

@@ -1,10 +1,8 @@
 ---
+# Hugo plumbing only — do not edit your links here.
+# headless: true keeps this folder from becoming a public
+# /sidebar/ page. The files you actually edit are the
+# named ones beside it: bio.md, basic-info.md and
+# code-and-contact.md.
 headless: true
-links:
-    - link: "https://github.com/ogreload3d"
-      name: "GitHub"
-      note: "ogreload3d — games, projects and code in progress"
-    - link: "mailto:admin@dopagaki.party?subject=Business%20inquiry"
-      name: "admin@dopagaki.party"
-      note: "For business inquiries — yes, hire me."
 ---

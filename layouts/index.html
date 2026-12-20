@@ -17,8 +17,7 @@
                  display width/height in px. Ship the file at
                  twice the display size so it stays crisp on
                  retina phones, and keep it under 100 KB.
-                 No [params.avatar]? The old sidebar icon-path
-                 still works as a fallback. */}}
+                 No [params.avatar]? No portrait is shown. */}}
             {{ $avatar := .Site.Params.avatar }}
             {{ $avatarPath := "" }}{{ $avatarAlt := printf "%s portrait" .Site.Title }}
             {{ $avatarW := 160 }}{{ $avatarH := 160 }}
@@ -27,11 +26,6 @@
                 {{ $avatarAlt = .alt | default $avatarAlt }}
                 {{ $avatarW = .width | default $avatarW }}
                 {{ $avatarH = .height | default $avatarW }}
-            {{ end }}
-            {{ if not $avatarPath }}
-                {{ with .Site.GetPage "section" "/sidebar/_index.md" }}
-                {{ $avatarPath = index .Params "icon-path" | default "" }}
-                {{ end }}
             {{ end }}
             {{ with $avatarPath }}
             <div id="avatar">
@@ -46,13 +40,13 @@
                  neither. Delete a file to disable its box; no
                  params needed. The wrapper div sits inside the
                  with, so a missing file leaves no empty box. */}}
-            {{ with .Site.GetPage "section" "/sidebar/bio.md" }}
+            {{ with .Site.GetPage "/sidebar/bio" }}
             <div id="bio">
                 {{ .Content | safeHTML }}
             </div>
             {{ end }}
 
-            {{ with .Site.GetPage "section" "/sidebar/basic-info.md" }}
+            {{ with .Site.GetPage "/sidebar/basic-info" }}
             <div class="small-box">
                 {{ .Content | safeHTML }}
             </div>
@@ -85,25 +79,21 @@
                 </nav>
                 {{ end }}
             </details>
-            <script>
-              // Fold the categories away on phones, keep them open on desktop.
-              (() => {
-                const categories = document.querySelector("#sidebar .categories");
-                const phone = window.matchMedia("(max-width: 800px)");
-                const apply = () => { categories.open = !phone.matches; };
-                apply();
-                phone.addEventListener("change", apply);
-              })();
-            </script>
 
-            {{/* Contact block: each link gets a big name line and a
-                 small note saying what it is for. The entries themselves
-                 live in content/sidebar/_index.md, edit them there. */}}
-            <nav class="contact-links" aria-label="Code and contact">
-                <h2>Code &amp; contact</h2>
+            {{/* Contact block: same fold as categories. Content is
+                 king on phones, so GitHub/email hide behind one tap;
+                 desktop keeps the ruled list open. Entries live in
+                 content/sidebar/code-and-contact.md:
+                 its title is the header, links are the entries. */}}
+            {{ with .Site.GetPage "/sidebar/code-and-contact" }}
+            {{ $heading := .Title | default "Code & contact" }}
+            {{ with .Params.links }}
+            <details class="contact-links" open>
+                <summary>{{ $heading }} <span>links</span></summary>
+                <nav aria-label="{{ $heading }}">
+                <h2>{{ $heading }}</h2>
                 <ul>
-                {{ with .Site.GetPage "section" "/sidebar/_index.md" }}
-                {{ range .Params.links }}
+                {{ range . }}
                     <li>
                         <a href="{{ .link }}"{{ if not (strings.HasPrefix .link "mailto:") }} rel="me noopener"{{ end }}>
                             <span class="contact-name">{{ .name }}</span>
@@ -111,9 +101,24 @@
                         </a>
                     </li>
                 {{ end }}
-                {{ end }}
                 </ul>
-            </nav>
+                </nav>
+            </details>
+            {{ end }}
+            {{ end }}
+            <script>
+              // Fold categories and contact away on phones; desktop open.
+              // Native details/summary keeps this keyboard/screen-reader
+              // accessible, and no script simply leaves both visible.
+              (() => {
+                const folds = document.querySelectorAll(
+                  "#sidebar .categories, #sidebar .contact-links");
+                const phone = window.matchMedia("(max-width: 800px)");
+                const apply = () => folds.forEach(f => { f.open = !phone.matches; });
+                apply();
+                phone.addEventListener("change", apply);
+              })();
+            </script>
         </aside>
         <main>
         {{ $pages := where .Site.RegularPages "Section" "posts" }}

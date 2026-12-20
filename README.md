@@ -38,6 +38,9 @@ github = 'https://github.com/you/my-game'  # optional
 
 Typography and layout shortcodes are documented live on the
 specimen page (`content/specimen.md`), each with copyable code.
+Sidebar boxes are plain files in `content/sidebar/`: `bio.md`,
+`basic-info.md`, and `code-and-contact.md` (header + links).
+Delete one to hide it.
 
 ## Crunch pics
 

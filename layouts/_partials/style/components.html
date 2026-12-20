@@ -1,20 +1,23 @@
-/* COMPONENTS -- categories fold, project PLAY links.
+/* COMPONENTS -- sidebar folds, project PLAY links.
    Last on purpose: these override chrome/mobile above. */
 /* TAGS FOLD — desktop shows the tag buttons as always, so the
    summary line is hidden there. On phones the summary becomes
    the one tappable line and the buttons hide until opened. */
-#sidebar .categories > summary {
+#sidebar .categories > summary,
+#sidebar .contact-links > summary {
   display: none;
 }
 
 @media only screen and (max-width: 800px) {
-  #sidebar > .categories {
+  #sidebar > .categories,
+  #sidebar > .contact-links {
     flex: 1 0 100%;
     margin: 0.25em 0 0.5em;
     text-align: left;
   }
 
-  #sidebar .categories > summary {
+  #sidebar .categories > summary,
+  #sidebar .contact-links > summary {
     display: flex;
     justify-content: space-between;
     align-items: center;
@@ -28,11 +31,13 @@
     list-style: none;
   }
 
-  #sidebar .categories > summary::-webkit-details-marker {
+  #sidebar .categories > summary::-webkit-details-marker,
+  #sidebar .contact-links > summary::-webkit-details-marker {
     display: none;
   }
 
-  #sidebar .categories > summary span {
+  #sidebar .categories > summary span,
+  #sidebar .contact-links > summary span {
     font-size: 0.85em;
     font-weight: normal;
     letter-spacing: normal;
@@ -42,17 +47,20 @@
   }
 
   /* A quiet + / − so the fold reads as tappable. */
-  #sidebar .categories > summary::after {
+  #sidebar .categories > summary::after,
+  #sidebar .contact-links > summary::after {
     content: "+";
     font-size: 1.2em;
     line-height: 1;
   }
 
-  #sidebar .categories[open] > summary::after {
+  #sidebar .categories[open] > summary::after,
+  #sidebar .contact-links[open] > summary::after {
     content: "−";
   }
 
-  #sidebar .categories > summary:focus-visible {
+  #sidebar .categories > summary:focus-visible,
+  #sidebar .contact-links > summary:focus-visible {
     outline: 2px solid var(--color-accent);
     outline-offset: 2px;
   }
@@ -69,9 +77,14 @@
     padding: 0 0 0.75em;
   }
 
+  /* The summary is the mobile heading; hide the desktop h2
+     inside the fold so it does not repeat when opened. */
+  #sidebar .contact-links h2 {
+    display: none;
+  }
+
   /* Above the fold is for the first post: shorter masthead and
-     less air under the sidebar on phones. Code & contact itself
-     is unchanged. */
+     less air under the sidebar on phones. */
   header {
     min-height: 72px;
   }

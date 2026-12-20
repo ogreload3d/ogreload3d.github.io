@@ -530,3 +530,33 @@ Both start as drafts with one lane category, freeform tags, and the scraper fiel
 
 *Printed with care, in the digital age.*
 {{< /layout/center >}}
+
+## Sidebar files
+
+The sidebar boxes are plain named files in
+`content/sidebar/`. Delete a file to hide its box.
+(`_index.md` in that folder is Hugo plumbing only —
+`headless: true` stops a public `/sidebar/` page.
+Nothing to edit in it.)
+
+- `bio.md` — the short bio under the portrait.
+- `basic-info.md` — the little fact box (optional).
+- `code-and-contact.md` — header plus links:
+
+```yaml
+---
+headless: true
+title: "Code & contact"
+links:
+    - link: "https://github.com/your-name"
+      name: "GitHub"
+      note: "games, projects and code in progress"
+    - link: "mailto:you@example.com"
+      name: "you@example.com"
+      note: "For business inquiries — yes, hire me."
+---
+```
+
+The `title` is the header shown on desktop and in the
+mobile fold; each link needs `name` and `link`, `note`
+is the small line under it.

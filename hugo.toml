@@ -13,7 +13,8 @@ unsafe = true
 [params]
   description = "Estonian in Japan. Browser games, hard-hitting essays and fluff notes, in one old-style blog that works on your phone."
   author = "dopagaki"
-  # Colour scheme name from data/themes.yaml.
+  # Colour scheme from data/themes.yaml: light-yellow,
+  # baby-blue, light-gray, light-pink, dark-plum.
   colorScheme = 'light-pink'
   homeTitle = "dopagaki.party — games, essays and notes by Erik"
   favicon = "pfp2.png"
