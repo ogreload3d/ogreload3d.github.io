@@ -1,0 +1,6 @@
+# Local dogfooding: `hugo serve` (development environment) uses the
+# sibling theme checkout, so theme edits show on the real blog instantly.
+# Production builds ignore this file and use the pinned module version
+# in go.mod, which CI fetches from GitHub.
+[module]
+  replacements = "github.com/ogreload3d/dopagaki-theme -> ../../dopagaki-theme"

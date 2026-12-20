@@ -14,10 +14,10 @@ hugo --gc --minify
 
 ```sh
 # plain post
-hugo new content -k post posts/$(date +%Y%m%d_%H%M%S)-my-title.md
+hugo --environment development new content -k post posts/$(date +%Y%m%d_%H%M%S)-my-title.md
 
 # post with its own images (folder bundle, drop images next to index.md)
-hugo new content -k imaged-post posts/$(date +%Y%m%d_%H%M%S)-my-title
+hugo --environment development new content -k imaged-post posts/$(date +%Y%m%d_%H%M%S)-my-title
 ```
 
 Posts start as drafts; flip `draft = false` when ready.
@@ -53,12 +53,50 @@ crunch image.png png 64   # format and colour count optional
 
 Needs ImageMagick. That is all direnv does here.
 
-## Deploy
+## Deploy (Cloudflare Pages)
 
-Push to `master` builds and deploys via GitHub Actions
-(GitHub Pages, plus Neocities as fallback). No server to maintain.
+Push to `master` -> GitHub Actions builds Hugo and deploys to
+Cloudflare Pages (`.github/workflows/cloudflare-pages.yml`).
+GitHub Pages / Neocities workflows are manual fallbacks now
+(Actions tab -> Run workflow). No server to maintain.
 
-## Theme
+One-time setup:
+
+1. Cloudflare dashboard -> Workers & Pages -> Create -> Pages ->
+   Upload assets. Project name: `dopagaki`. Upload anything once
+   to create it. Do NOT connect the Git repo here; the Action deploys.
+2. API token: My Profile -> API Tokens -> Create Token -> Custom:
+   permission Account -> Cloudflare Pages -> Edit, scoped to your account.
+3. Account ID: Workers & Pages overview, right sidebar.
+4. GitHub repo -> Settings -> Secrets and variables -> Actions, add:
+   `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
+5. Push `master`. Site appears at `dopagaki.pages.dev`.
+6. Custom domain: Pages project `dopagaki` -> Custom domains ->
+   add `dopagaki.party` and `www.dopagaki.party`. Since the zone is
+   already on Cloudflare it creates the DNS records itself; delete the
+   old apex A record (Vultr) if it complains. Leave MX/SPF alone,
+   mail keeps working. HTTPS is automatic.
+
+## Theme (dogfooding)
+
+This blog runs [dopagaki-theme](https://github.com/ogreload3d/dopagaki-theme)
+as a Hugo Module — there are no layouts in this repo anymore, so if the
+theme breaks, this blog breaks first. That is the point.
+
+- `hugo serve` uses the sibling checkout `../dopagaki-theme` directly
+  (see `config/development/hugo.toml`): edit the theme, refresh the blog.
+- Production builds use the version pinned in `go.mod`; CI (GitHub
+  Actions / Cloudflare Pages) fetches it from GitHub. Needs Go installed
+  for Hugo Modules to download it.
+- To ship a theme change: commit + tag a new version in the theme repo
+  (e.g. `v0.1.1`), push it, then bump the pin here and commit `go.mod`
+  (and `go.sum` once generated):
+
+```sh
+hugo mod get github.com/ogreload3d/dopagaki-theme@v0.1.1
+hugo --gc --minify   # verify, then commit go.mod/go.sum and push
+```
+
 
 Fork of [neopost](https://github.com/salatine/neopost) by salatine,
-heavily modified, GPL-3.0. Extracted as dopagaki-theme.
+heavily modified, GPL-3.0.
