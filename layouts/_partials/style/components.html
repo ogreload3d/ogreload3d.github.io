@@ -1,0 +1,96 @@
+/* COMPONENTS -- categories fold, project PLAY links.
+   Last on purpose: these override chrome/mobile above. */
+/* TAGS FOLD — desktop shows the tag buttons as always, so the
+   summary line is hidden there. On phones the summary becomes
+   the one tappable line and the buttons hide until opened. */
+#sidebar .categories > summary {
+  display: none;
+}
+
+@media only screen and (max-width: 800px) {
+  #sidebar > .categories {
+    flex: 1 0 calc(100% - 2em);
+    margin: 0.25em 1em 0.5em;
+    text-align: left;
+  }
+
+  #sidebar .categories > summary {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    min-height: 44px;
+    padding: 0.35em 0.15em;
+    font-family: var(--font-display);
+    font-weight: bold;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    cursor: pointer;
+    list-style: none;
+  }
+
+  #sidebar .categories > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  #sidebar .categories > summary span {
+    font-size: 0.85em;
+    font-weight: normal;
+    letter-spacing: normal;
+    text-transform: none;
+    text-decoration: underline;
+    text-underline-offset: 0.18em;
+  }
+
+  /* A quiet + / − so the fold reads as tappable. */
+  #sidebar .categories > summary::after {
+    content: "+";
+    font-size: 1.2em;
+    line-height: 1;
+  }
+
+  #sidebar .categories[open] > summary::after {
+    content: "−";
+  }
+
+  #sidebar .categories > summary:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  /* Expanded buttons: same look, less padding, so opening the
+     fold does not shove the first post a full screen down. */
+  #sidebar .categories ul.navigationlist {
+    justify-content: flex-start;
+    gap: 0.4em;
+    line-height: normal;
+    padding: 0.25em 0 0.75em;
+  }
+
+  #sidebar .categories ul.navigationlist li {
+    margin: 0;
+  }
+
+  #sidebar .categories ul.navigationlist li a {
+    margin: 0;
+    padding: 0.55em 0.8em;
+  }
+
+  /* Above the fold is for the first post: shorter masthead and
+     less air under the sidebar on phones. Code & contact itself
+     is unchanged. */
+  header {
+    min-height: 72px;
+  }
+
+  #sidebar {
+    margin-bottom: 0.5em;
+  }
+}
+
+/* Project links: the PLAY button is the biggest link on the
+   page, because playing the thing is the point of the post.
+   GitHub/download sit next to it, smaller and quieter. */
+.project-links { margin: 0.8em 0; }
+.project-link-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.4em 1em; margin: 0.35em 0; }
+.project-play { font-size: 1.35em; font-weight: bold; }
+.project-extra { font-size: 0.95em; }

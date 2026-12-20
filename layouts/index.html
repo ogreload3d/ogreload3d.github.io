@@ -1,0 +1,127 @@
+{{ define "main" }}
+    {{ if .IsTranslated }}
+    <nav class="languages links">
+        <ul>
+        {{ range .Translations }}
+        <li>
+            <a href="{{ .RelPermalink }}">{{ or (.Language.LanguageName) (.Language.Lang) }}</a>
+        </li>
+        {{ end }}
+        </ul>
+    </nav>
+    {{ end }}
+    <div id="content">
+        <aside id="sidebar">
+            <div id="avatar">
+                {{ with .Site.GetPage "section" "/sidebar/_index.md" }}
+                <img src="{{ index .Params "icon-path" }}" alt="{{ .Site.Title }} portrait">
+                {{ end }}
+            </div>
+
+            {{/* Bio and basic-info are each optional, in any
+                 combination: keep both files, either one, or
+                 neither. Delete a file to disable its box; no
+                 params needed. The wrapper div sits inside the
+                 with, so a missing file leaves no empty box. */}}
+            {{ with .Site.GetPage "section" "/sidebar/bio.md" }}
+            <div id="bio">
+                {{ .Content | safeHTML }}
+            </div>
+            {{ end }}
+
+            {{ with .Site.GetPage "section" "/sidebar/basic-info.md" }}
+            <div class="small-box">
+                {{ .Content | safeHTML }}
+            </div>
+            {{ end }}
+
+            {{/* Categories are for browsing deeper once you have bought in,
+                 so on phones they fold away behind one tap and the
+                 first post gets the screen. Desktop keeps them open;
+                 the tiny script below only closes the fold on narrow
+                 screens (no script = categories simply stay visible). */}}
+            <details class="categories" open>
+                <summary>Categories <span>read more</span></summary>
+                <ul class="navigationlist">
+                {{ $categories := .Site.Taxonomies.categories | sort }}
+                {{/* All posts is not a tag: it is the /posts/ section archive,
+                     listing everything by date. Categories after it are the lanes. */}}
+                <li class="page-item"><a href="/posts/">All posts</a></li>
+                {{ range $categories }}<li class="page-item"><a href="{{ .Page.RelPermalink }}">{{ .Page.Title }}</a></li>{{ end }}
+                </ul>
+                {{/* Tags are the freeform topics, so they sit under the
+                     lanes as a smaller second row, with counts. No tags
+                     anywhere yet = no row at all. On phones this is
+                     inside the fold, so the first post keeps the screen. */}}
+                {{ with .Site.Taxonomies.tags }}
+                <nav class="tag-row" aria-label="Tags">
+                    <span class="tag-row-label">Tags</span>
+                    <ul>
+                    {{ range .ByCount }}<li><a href="{{ .Page.RelPermalink }}">#{{ .Page.Title }} <span class="tag-count">({{ .Count }})</span></a></li>{{ end }}
+                    </ul>
+                </nav>
+                {{ end }}
+            </details>
+            <script>
+              // Fold the categories away on phones, keep them open on desktop.
+              (() => {
+                const categories = document.querySelector("#sidebar .categories");
+                const phone = window.matchMedia("(max-width: 800px)");
+                const apply = () => { categories.open = !phone.matches; };
+                apply();
+                phone.addEventListener("change", apply);
+              })();
+            </script>
+
+            {{/* Contact block: each link gets a big name line and a
+                 small note saying what it is for. The entries themselves
+                 live in content/sidebar/_index.md, edit them there. */}}
+            <nav class="contact-links" aria-label="Code and contact">
+                <h2>Code &amp; contact</h2>
+                <ul>
+                {{ with .Site.GetPage "section" "/sidebar/_index.md" }}
+                {{ range .Params.links }}
+                    <li>
+                        <a href="{{ .link }}"{{ if not (strings.HasPrefix .link "mailto:") }} rel="me noopener"{{ end }}>
+                            <span class="contact-name">{{ .name }}</span>
+                            {{ with .note }}<span class="contact-note">{{ . }}</span>{{ end }}
+                        </a>
+                    </li>
+                {{ end }}
+                {{ end }}
+                </ul>
+            </nav>
+        </aside>
+        <main>
+        {{ $pages := where .Site.RegularPages "Section" "posts" }}
+        {{ range $index, $page := (.Paginate $pages).Pages }}
+            <article id="post-{{ $index }}">
+                <div class="post-header">
+                {{ $lane := partial "lane.html" . }}
+                <div class="kicker">{{ upper $lane }}</div>
+                <h2 class="post-title {{ $lane }}-title"><a href="{{ .RelPermalink }}">{{ .Title }}</a></h2>
+                <span class="timestamp">{{ $page.Date.Format (.Site.Params.dateFormat | default "2 Jan 2006") }}</span>
+                </div>
+                <hr>
+                <p>{{ .Summary | replaceRE "<h1" "<h3" | replaceRE "</h1>" "</h3>" | safeHTML }}</p>
+                {{ with index $page.Params "title-images" }}
+                <div class="photosetx2">
+                    {{ range first 2 . }}
+                    {{ $img := $page.Resources.GetMatch . }}
+                    {{ if $img }}
+                        <a href="{{ $img.RelPermalink }}" target="_blank"><img src="{{ $img.RelPermalink }}" alt="{{ $page.Title }}"></a>
+                    {{ end }}
+                    {{ end }}
+                </div>
+                {{ end }}
+                {{ partial "project-links.html" $page }}
+                <div class="read-more-btn">
+                    {{ $readMore := .Site.Params.readMoreText | default "Read more" }}
+                    <a href="{{ .RelPermalink }}" aria-label="{{ $readMore }}: {{ .Title }}">{{ $readMore }}</a>
+                </div>
+            </article>
+        {{ end }}
+        {{ partial "pagination.html" (dict "page" . "format" "terse") }}
+        </main>
+    </div>
+{{ end }}

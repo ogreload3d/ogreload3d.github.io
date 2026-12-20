@@ -1,0 +1,9 @@
+.env
+public/
+resources/
+.hugo_build.lock
+
+.python-version
+pyproject.toml
+uv.lock
+src/

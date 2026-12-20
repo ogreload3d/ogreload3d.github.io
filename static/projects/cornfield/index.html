@@ -1,0 +1,760 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Children of the Cornfield</title>
+<style>
+  /* ---- layout: canvas fills viewport, UI overlays on top ---- */
+  html,body{margin:0;padding:0;height:100%;background:#05060d;overflow:hidden;
+    font-family:'Segoe UI',system-ui,sans-serif;color:#eee;touch-action:none;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;}
+  canvas{display:block;background:#0a0c1a;}
+  .overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+    justify-content:center;text-align:center;background:rgba(4,5,14,.78);z-index:5;}
+  .hidden{display:none!important;}
+  h1{font-size:clamp(26px,6vw,54px);margin:.2em 0;text-shadow:0 0 18px #7f5cff,0 0 4px #000;letter-spacing:2px;}
+  h1 .corn{color:#ffd84d;}
+  .sub{color:#9aa3c7;margin:.2em 1em 1em;font-size:clamp(12px,2.4vw,16px);max-width:640px;line-height:1.5;}
+  .btn{cursor:pointer;border:2px solid #7f5cff;background:#171a33;color:#fff;
+    padding:10px 26px;border-radius:8px;font-size:18px;margin:6px;user-select:none;}
+  .btn:hover{background:#242a55;}
+  .btn.small{padding:6px 12px;font-size:14px;}
+  #hud{position:absolute;top:0;left:0;right:0;display:flex;justify-content:space-between;
+    padding:8px 12px;font-size:15px;z-index:3;pointer-events:none;text-shadow:0 1px 3px #000;}
+  #hud .hearts{font-size:20px;}
+  #karaoke{position:absolute;bottom:52px;left:0;right:0;text-align:center;z-index:3;
+    font-style:italic;color:#ffe27a;text-shadow:0 0 8px #000;pointer-events:none;
+    font-size:clamp(13px,3vw,18px);min-height:1.3em;}
+  #topbtns{position:absolute;top:6px;left:50%;transform:translateX(-50%);z-index:4;display:flex;gap:6px;}
+  #topbtns .btn{pointer-events:auto;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="cv"></canvas>
+
+  <!-- HUD (drawn in DOM for crisp text) -->
+  <div id="hud" class="hidden">
+    <div><span class="hearts" id="hearts">❤❤❤</span> &nbsp; Score: <b id="score">0</b> &nbsp; Best: <b id="best">0</b></div>
+    <div id="hem">Hemingford: 13.7 mi</div>
+  </div>
+  <div id="karaoke"></div>
+  <div id="topbtns" class="hidden">
+    <button class="btn small" id="muteBtn">🔊</button>
+    <button class="btn small" id="pauseBtn">⏸ P</button>
+  </div>
+
+  <!-- Start / game over / pause screens -->
+  <div id="startScreen" class="overlay">
+    <h1>CHILDREN OF THE <span class="corn">CORNFIELD</span></h1>
+    <div class="sub">Endless night drive. Dodge the sickle-swinging teens.<br>
+      Run over the bonus weirdos for points. Hemingford is always… almost.<br><br>
+      ⌨ Arrows/WASD: steer + speed &nbsp;·&nbsp; 📱 drag or hold left/right half<br>
+      P = pause &nbsp;·&nbsp; first tap/click starts the music (browser rule).</div>
+    <button class="btn" id="startBtn">START ENGINE</button>
+    <div class="sub" style="opacity:.6">a parody homage — original code, art &amp; music</div>
+  </div>
+  <div id="overScreen" class="overlay hidden">
+    <h1>GAME OVER</h1>
+    <div class="sub" id="overMsg">You became part of the harvest.</div>
+    <div style="font-size:22px">Score: <b id="finalScore">0</b> &nbsp;·&nbsp; Best: <b id="finalBest">0</b></div>
+    <button class="btn" id="restartBtn">RESTART</button>
+  </div>
+  <div id="pauseScreen" class="overlay hidden">
+    <h1>PAUSED</h1>
+    <button class="btn" id="resumeBtn">RESUME</button>
+  </div>
+</div>
+
+<script>
+'use strict';
+/* =====================================================================
+   CHILDREN OF THE CORNFIELD — single-file browser game
+   Canvas rendering + WebAudio music + speechSynthesis vocals.
+   No external assets. All art drawn procedurally.
+   ===================================================================== */
+
+/* ---------------- canvas & sizing ---------------- */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  // portrait phone: full window. Desktop: letterboxed 3:4-ish play area capped.
+  const maxW = Math.min(window.innerWidth, 520);
+  const maxH = window.innerHeight;
+  W = maxW; H = maxH;
+  cv.width = W * DPR; cv.height = H * DPR;
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ---------------- game state ---------------- */
+const S = {
+  mode: 'start',          // start | play | pause | over
+  t: 0,                   // elapsed play time (s)
+  speed: 260,             // px/s forward speed (increases with time)
+  laneX: 0,               // player x offset from road center (-1..1 style handled by carX)
+  carX: 0,                // player x in px (centered on road)
+  hearts: 3,
+  invuln: 0,              // seconds of invulnerability left
+  shake: 0,
+  score: 0,
+  best: 0,                // session best only (memory, no localStorage)
+  roadOffset: 0,          // scrolling road markings offset
+  hem: 13.7,              // "Hemingford" distance gag
+  hemMsg: '',
+  obstacles: [],          // teens (harmful)
+  bonuses: [],            // bonus targets
+  particles: [],
+  floats: [],             // floating score text
+  cornPhase: 0,
+  nextOb: 1.2, nextBon: 2.5,
+};
+
+const ROAD_W = () => Math.min(W * 0.42, 200);   // road width
+const roadL = () => (W - ROAD_W()) / 2;
+
+/* ---------------- input ---------------- */
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyP') togglePause();
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();
+  if (S.mode === 'start' && (e.code === 'Space' || e.code === 'Enter')) startGame();
+  if (S.mode === 'over'  && e.code === 'Space') startGame();
+});
+addEventListener('keyup', e => keys[e.code] = false);
+
+// touch: drag anywhere to steer, hold left/right half fallback
+let touchX = null, touchStartX = null;
+function ptX(e){ const r = cv.getBoundingClientRect(); const p = e.touches ? e.touches[0] : e; return p.clientX - r.left; }
+cv.addEventListener('pointerdown', e => { touchX = ptX(e); touchStartX = touchX; });
+cv.addEventListener('pointermove', e => { if (touchX !== null) touchX = ptX(e); });
+cv.addEventListener('pointerup',   () => { touchX = touchStartX = null; });
+
+/* =====================================================================
+   AUDIO — original eurodance loop, ~132 BPM, WebAudio only.
+   ===================================================================== */
+const AC = window.AudioContext || window.webkitAudioContext;
+let ac = null, masterGain = null, musicOn = true, muted = false;
+let musicStartTime = 0;      // ac.currentTime when the loop scheduler began
+let silentBufPlayed = false; // 1-sample silent-buffer unlock trick (once)
+const BPM = 132;
+const BEAT = 60 / BPM;                 // seconds per beat
+const BAR  = BEAT * 4;                 // seconds per bar (4/4)
+const LOOP_BARS = 4;                   // song loop = 4 bars (one per chord)
+const LOOP_LEN = BAR * LOOP_BARS;
+
+/* Chord loop: Am – F – C – G (original arrangement/melody on top).
+   midi numbers; bass on root, arp plays chord tones. */
+const CHORDS = [
+  [57, 60, 64],   // Am
+  [53, 57, 60],   // F
+  [48, 52, 55],   // C
+  [55, 59, 62],   // G
+];
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+
+/* Lead melody per bar (array of [beatOffset, midi, durBeats]) — ORIGINAL hook. */
+const MELODY = [
+  [[0,76,.5],[0.5,76,.5],[1,72,.5],[1.5,74,.5],[2,76,1],[3,69,1]],
+  [[0,72,.5],[0.5,72,.5],[1,69,.5],[1.5,72,.5],[2,77,1],[3,76,1]],
+  [[0,76,.5],[0.5,79,.5],[1,76,.5],[1.5,72,.5],[2,67,1],[3,72,1]],
+  [[0,74,.5],[0.5,74,.5],[1,71,.5],[1.5,74,.5],[2,79,1.5],[3.5,74,.5]],
+];
+
+function initAudio(){
+  if (ac) return;
+  ac = new AC();
+  masterGain = ac.createGain();
+  masterGain.gain.value = 0.5;
+  masterGain.connect(ac.destination);
+}
+
+/* Re-base the music clock so notes never bunch up after the context
+   resumes from a suspended/interrupted state. */
+function rebaseMusic(){
+  if (!ac) return;
+  musicStartTime = ac.currentTime + 0.1;
+  nextBar = 0;
+}
+
+function resumeAC(){
+  if (!ac) return;
+  if (ac.state === 'suspended' || ac.state === 'interrupted'){
+    try {
+      const p = ac.resume();
+      if (p && p.then) p.then(rebaseMusic, () => {});   // rejection caught silently
+    } catch (e){}
+  }
+  // classic iOS unlock: a 1-sample silent buffer through destination
+  try {
+    const buf = ac.createBuffer(1, 1, 22050);
+    const src = ac.createBufferSource();
+    src.buffer = buf;
+    src.connect(ac.destination);
+    src.start(0);
+  } catch (e){}
+}
+
+/* Create/resume the context from ANY gesture, not only pointerdown. */
+function ensureAudio(){
+  initAudio();
+  resumeAC();
+}
+['pointerdown','touchend','click','keydown'].forEach(ev =>
+  document.addEventListener(ev, ensureAudio, { passive: true }));
+
+/* Come back to the tab -> context may be suspended again: resume + re-base. */
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) resumeAC();
+});
+
+/* --- tiny synth voices --- */
+function kick(time){
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = 'sine';
+  o.frequency.setValueAtTime(150, time);
+  o.frequency.exponentialRampToValueAtTime(45, time + 0.12);
+  g.gain.setValueAtTime(0.9, time);
+  g.gain.exponentialRampToValueAtTime(0.001, time + 0.25);
+  o.connect(g).connect(masterGain); o.start(time); o.stop(time + 0.3);
+}
+function hat(time, open){
+  const len = open ? 0.18 : 0.05;
+  const buf = ac.createBuffer(1, ac.sampleRate * len, ac.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const src = ac.createBufferSource(); src.buffer = buf;
+  const f = ac.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 7000;
+  const g = ac.createGain();
+  g.gain.setValueAtTime(0.25, time);
+  g.gain.exponentialRampToValueAtTime(0.001, time + len);
+  src.connect(f).connect(g).connect(masterGain); src.start(time);
+}
+function bass(time, midi){
+  const o = ac.createOscillator(), g = ac.createGain(), f = ac.createBiquadFilter();
+  o.type = 'sawtooth'; o.frequency.value = mtof(midi - 12);
+  f.type = 'lowpass'; f.frequency.setValueAtTime(900, time);
+  f.frequency.exponentialRampToValueAtTime(200, time + 0.2);
+  g.gain.setValueAtTime(0.32, time);
+  g.gain.exponentialRampToValueAtTime(0.001, time + BEAT * 0.9);
+  o.connect(f).connect(g).connect(masterGain); o.start(time); o.stop(time + BEAT);
+}
+function lead(time, midi, dur){
+  // two detuned saws = classic eurodance supersaw-ish lead
+  const g = ac.createGain();
+  g.gain.setValueAtTime(0.0001, time);
+  g.gain.linearRampToValueAtTime(0.09, time + 0.02);
+  g.gain.setValueAtTime(0.09, time + dur * 0.7);
+  g.gain.exponentialRampToValueAtTime(0.001, time + dur);
+  [-7, 7].forEach(det => {
+    const o = ac.createOscillator();
+    o.type = 'sawtooth'; o.frequency.value = mtof(midi); o.detune.value = det;
+    o.connect(g); o.start(time); o.stop(time + dur + 0.05);
+  });
+  g.connect(masterGain);
+}
+function pad(time, chord, dur){
+  chord.forEach(m => {
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = 'triangle'; o.frequency.value = mtof(m + 12);
+    g.gain.setValueAtTime(0.0001, time);
+    g.gain.linearRampToValueAtTime(0.035, time + 0.1);
+    g.gain.setValueAtTime(0.035, time + dur * 0.8);
+    g.gain.linearRampToValueAtTime(0.0001, time + dur);
+    o.connect(g).connect(masterGain); o.start(time); o.stop(time + dur + 0.05);
+  });
+}
+
+/* --- lookahead scheduler: schedules music ~150ms ahead on a timer --- */
+let nextBar = 0;
+function scheduleMusic(){
+  if (!ac || !musicOn) return;
+  if (ac.state !== 'running') return;   // don't schedule while suspended/interrupted
+  const ahead = ac.currentTime + 0.15;
+  while (true){
+    const barTime = musicStartTime + nextBar * BAR;
+    if (barTime > ahead) break;
+    const t0 = barTime, chordIdx = nextBar % LOOP_BARS;
+    for (let b = 0; b < 4; b++){
+      const tb = t0 + b * BEAT;
+      kick(tb);                              // four-on-the-floor
+      hat(tb + BEAT / 2, b === 3);           // offbeat hats
+      bass(tb, CHORDS[chordIdx][0]);         // bass on root each beat
+    }
+    pad(t0, CHORDS[chordIdx], BAR);
+    MELODY[chordIdx].forEach(([bt, m, d]) => lead(t0 + bt * BEAT, m, d * BEAT));
+    // vocal hook (speechSynthesis) scheduled relative to same bar start
+    singBar(t0, chordIdx);
+    nextBar++;
+  }
+}
+
+/* --- karaoke lyric banner: which vocal line is current --- */
+const LYRICS = [
+  '♪ They walk the rows tonight… all night! ♪',
+  '♪ THIS IS THE CHILDREN OF THE CORN! ♪',
+  '♪ Watch the corn… oh yeah! ♪',
+  '♪ THE CHILDREN OF THE CORN! ♪',
+];
+let lyricEl = document.getElementById('karaoke');
+function currentLyric(){
+  // synced to the music loop: derived from loop time
+  const loopT = (ac.currentTime - musicStartTime) % LOOP_LEN;
+  return LYRICS[Math.floor(loopT / BAR) % LYRICS.length];
+}
+
+/* =====================================================================
+   VOCALS — speechSynthesis "chant" timed to the music loop.
+   ===================================================================== */
+function primeSpeech(){
+  // iOS only allows speechSynthesis AFTER a user gesture; prime it here and
+  // nudge speechSynthesis.resume() so later chants are allowed.
+  try {
+    const u = new SpeechSynthesisUtterance('');
+    u.volume = 0.001;
+    speechSynthesis.speak(u);
+    speechSynthesis.resume();
+  } catch (e){}
+}
+function speak(text, rate){
+  if (!window.speechSynthesis || muted) return;
+  // guard against piling up: drop the queue if it has grown too long
+  if (speechSynthesis.pending > 4) speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.rate = rate || 1; u.pitch = 1; u.volume = 0.8;
+  speechSynthesis.speak(u);
+}
+function singBar(t0, chordIdx){
+  // chant on bar 1 and bar 3 (of the loop) when audio first starts
+  const rel = t0 - musicStartTime;
+  const bar = Math.floor(rel / BAR) % LOOP_BARS;
+  const lines = [
+    'they walk the rows',
+    'this is the children of the corn',
+    'watch the corn',
+    'the children of the corn',
+  ];
+  // schedule speech slightly in the future using setTimeout offset (simple approach)
+  const delay = Math.max(0, (t0 - ac.currentTime) * 1000);
+  setTimeout(() => {
+    if (S.mode === 'play') speak(lines[bar], 1.15);
+    if (bar === 0) setTimeout(() => lyricEl.textContent = currentLyric(), 0);
+  }, delay);
+}
+
+/* =====================================================================
+   SPAWNING — teens (obstacles) and bonus weirdos
+   ===================================================================== */
+function spawnObstacle(){
+  const rw = ROAD_W(), l = roadL();
+  S.obstacles.push({
+    x: l + 20 + Math.random() * (rw - 40),
+    y: -60,
+    walk: Math.random() < 0.5,          // some walk side-to-side
+    dir: Math.random() < .5 ? -1 : 1,
+    phase: Math.random() * 6.28,
+    w: 26, h: 44,
+  });
+}
+const BONUS_TYPES = [
+  { name: 'Malachai', pts: 500, color: '#e03a3a', label: '#ffb0b0', size: 1.0 },
+  { name: 'the Blue Man', pts: 300, color: '#3a7ce0', label: '#a8ccff', size: 1.0 },
+  { name: 'He Who Walks Behind the Rows', pts: 1000, color: '#1a1230', label: '#c9b8ff', size: 1.5 },
+];
+function spawnBonus(){
+  const rw = ROAD_W(), l = roadL();
+  let type;
+  const r = Math.random();
+  type = r < 0.08 ? BONUS_TYPES[2] : (r < 0.5 ? BONUS_TYPES[0] : BONUS_TYPES[1]);
+  S.bonuses.push({
+    type,
+    x: l + 25 + Math.random() * (rw - 50),
+    y: -60,
+    phase: Math.random() * 6.28,
+    w: 24 * type.size, h: 40 * type.size,
+  });
+}
+
+/* ---------------- effects ---------------- */
+function addParticles(x, y, color, n){
+  for (let i = 0; i < n; i++){
+    const a = Math.random() * 6.28, sp = 60 + Math.random() * 160;
+    S.particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+      life: 0.5 + Math.random() * 0.5, color, star: Math.random() < 0.3 });
+  }
+}
+function addFloat(x, y, text, color){
+  S.floats.push({ x, y, text, color, life: 1.2 });
+}
+let flashT = 0;
+
+/* ---------------- collision ---------------- */
+function hit(a, b){
+  return Math.abs(a.x - b.x) < (a.w + b.w) / 2 && Math.abs(a.y - b.y) < (a.h + b.h) / 2;
+}
+const CAR = { w: 26, h: 46 };
+function carPos(){ return { x: S.carX, y: H - 90, w: CAR.w, h: CAR.h }; }
+
+/* =====================================================================
+   UPDATE
+   ===================================================================== */
+const MSGS = [
+  'the corn is patient.', 'still no Hemingford.', 'it keeps moving??',
+  'gramps said "half a mile away" 40 years ago',
+  'the rows are taller than the car.', 'almost. (not almost.)',
+  'GPS: "recalculating… never."', 'shortcut? there is no shortcut.',
+];
+let msgTimer = 3;
+
+function update(dt){
+  S.t += dt;
+  // difficulty ramps: speed increases over time, capped
+  S.speed = Math.min(260 + S.t * 7, 560);
+
+  // score from distance
+  S.score += S.speed * dt * 0.12;
+
+  // ----- input -> steering -----
+  let steer = 0;
+  if (keys.ArrowLeft || keys.KeyA) steer -= 1;
+  if (keys.ArrowRight || keys.KeyD) steer += 1;
+  if (touchX !== null){
+    const moved = touchStartX !== null && Math.abs(touchX - touchStartX) > 6;
+    if (moved){
+      // drag: steer the car toward the finger's x (deadzone near the car)
+      steer = Math.max(-1, Math.min(1, (touchX - S.carX) / 40));
+    } else {
+      // halves fallback: just holding a screen half steers that way
+      steer = touchX < W / 2 ? -1 : 1;
+    }
+  }
+  const rw = ROAD_W(), l = roadL();
+  S.carX += steer * 240 * dt;
+  S.carX = Math.max(l + 16, Math.min(l + rw - 16, S.carX));
+
+  // up/down = speed nudge within a band around base
+  let nudge = 0;
+  if (keys.ArrowUp || keys.KeyW) nudge += 90;
+  if (keys.ArrowDown || keys.KeyS) nudge -= 110;
+  S.speed = Math.max(140, S.speed + nudge * dt * 3);
+  const scroll = S.speed;
+
+  // road markings scroll
+  S.roadOffset = (S.roadOffset + scroll * dt) % 60;
+  S.cornPhase += dt * 2;
+
+  // hemingford gag: decreases slowly, resets upward, floor ~3 mi
+  S.hem -= dt * 0.05;
+  if (S.hem < 3) S.hem = 9 + Math.random() * 6;
+  msgTimer -= dt;
+  if (msgTimer <= 0){ S.hemMsg = MSGS[(Math.random() * MSGS.length) | 0]; msgTimer = 4 + Math.random() * 3; }
+  document.getElementById('hem').textContent =
+    'Hemingford: ' + S.hem.toFixed(1) + ' mi — ' + S.hemMsg;
+
+  // ----- spawning (rate grows with time) -----
+  S.nextOb -= dt; S.nextBon -= dt;
+  if (S.nextOb <= 0){ spawnObstacle(); S.nextOb = Math.max(0.55, 1.5 - S.t * 0.02); }
+  if (S.nextBon <= 0){ spawnBonus();   S.nextBon = 1.8 + Math.random() * 2; }
+
+  const cp = carPos();
+
+  // ----- obstacles -----
+  for (const o of S.obstacles){
+    o.y += scroll * dt * 0.9;   // teens move slightly slower than car (they're close)
+    if (o.walk){
+      o.phase += dt * 2;
+      o.x += Math.sin(o.phase) * 40 * dt * o.dir;
+      o.x = Math.max(l + 14, Math.min(l + rw - 14, o.x));
+    }
+    if (S.invuln <= 0 && hit(o, cp)){
+      o.dead = true;
+      S.hearts--;
+      S.invuln = 1.5;
+      S.shake = 0.4;
+      addParticles(cp.x, cp.y - 10, '#ff5a3c', 14);
+      addFloat(o.x, o.y, 'CRUNCH!', '#ffd84d');
+      beep(120, 0.2, 'square', 0.2);
+      if (S.hearts <= 0) gameOver();
+    }
+  }
+  S.obstacles = S.obstacles.filter(o => o.y < H + 80 && !o.dead);
+
+  // ----- bonus targets -----
+  for (const b of S.bonuses){
+    b.y += scroll * dt;
+    b.phase += dt * 3;
+    if (!b.dead && hit(b, cp)){
+      b.dead = true;
+      S.score += b.type.pts;
+      addFloat(b.x, b.y, '+' + b.type.pts, b.type.label);
+      addFloat(b.x, b.y - 18, b.type.name, '#fff');
+      addParticles(b.x, b.y, b.type.color, 18);
+      beep(880, 0.12, 'triangle', 0.18);
+      if (b.type === BONUS_TYPES[2]) flashT = 0.25;   // screen flash for HWWBtR
+    }
+  }
+  S.bonuses = S.bonuses.filter(b => b.y < H + 80 && !b.dead);
+
+  // particles / floats / timers
+  S.particles.forEach(p => { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 200 * dt; p.life -= dt; });
+  S.particles = S.particles.filter(p => p.life > 0);
+  S.floats.forEach(f => { f.y -= 40 * dt; f.life -= dt; });
+  S.floats = S.floats.filter(f => f.life > 0);
+  if (S.invuln > 0) S.invuln -= dt;
+  if (S.shake > 0) S.shake -= dt;
+  if (flashT > 0) flashT -= dt;
+
+  updateHUD();
+}
+
+function updateHUD(){
+  document.getElementById('score').textContent = Math.floor(S.score);
+  document.getElementById('best').textContent = Math.floor(S.best);
+  document.getElementById('hearts').textContent = '❤'.repeat(S.hearts) + '🖤'.repeat(3 - S.hearts);
+}
+
+/* small SFX (outside the music scheduler; simple one-shots) */
+function beep(freq, dur, type, vol){
+  if (!ac || muted) return;
+  const t = ac.currentTime;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  o.connect(g).connect(masterGain); o.start(t); o.stop(t + dur + 0.02);
+}
+
+/* =====================================================================
+   DRAW
+   ===================================================================== */
+let stars = null;
+function makeStars(){
+  stars = [];
+  for (let i = 0; i < 60; i++)
+    stars.push({ x: Math.random() * W, y: Math.random() * H * 0.4, r: Math.random() * 1.3 + 0.3 });
+}
+makeStars();
+addEventListener('resize', makeStars);
+
+function drawSky(){
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#060818'); g.addColorStop(1, '#101530');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // stars
+  ctx.fillStyle = '#cdd6ff';
+  stars.forEach(s => { ctx.globalAlpha = 0.4 + 0.6 * Math.abs(Math.sin(S.t + s.x)); ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 7); ctx.fill(); });
+  ctx.globalAlpha = 1;
+  // moon
+  ctx.fillStyle = '#f4f0d8';
+  ctx.beginPath(); ctx.arc(W - 46, 52, 22, 0, 7); ctx.fill();
+  ctx.fillStyle = '#dcd6b8';
+  ctx.beginPath(); ctx.arc(W - 52, 46, 5, 0, 7); ctx.arc(W - 40, 58, 3.5, 0, 7); ctx.fill();
+}
+
+function drawCornfield(){
+  const l = roadL(), r = l + ROAD_W();
+  // ground beside road
+  ctx.fillStyle = '#14200f';
+  ctx.fillRect(0, 0, l, H);
+  ctx.fillRect(r, 0, W - r, H);
+  // corn rows: vertical swaying stalks in columns on both sides
+  ctx.lineWidth = 3;
+  for (const side of [0, 1]){
+    for (let col = 0; col < 6; col++){
+      const x = side ? r + 14 + col * 16 : l - 14 - col * 16;
+      for (let y = -20; y < H + 20; y += 34){
+        const sway = Math.sin(S.cornPhase + y * 0.05 + col) * 6;
+        ctx.strokeStyle = col === 0 ? '#2f6b1f' : '#1d4a14';
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.quadraticCurveTo(x + sway, y - 12, x + sway * 1.6, y - 24);
+        ctx.stroke();
+      }
+    }
+  }
+}
+
+function drawRoad(){
+  const l = roadL(), rw = ROAD_W();
+  ctx.fillStyle = '#23252e';
+  ctx.fillRect(l, 0, rw, H);
+  // edges
+  ctx.fillStyle = '#5a5e6e';
+  ctx.fillRect(l, 0, 3, H); ctx.fillRect(l + rw - 3, 0, 3, H);
+  // center dashed markings, scrolling
+  ctx.strokeStyle = '#d8c95a'; ctx.lineWidth = 4;
+  ctx.setLineDash([26, 26]);
+  ctx.lineDashOffset = -S.roadOffset;
+  ctx.beginPath(); ctx.moveTo(W / 2, 0); ctx.lineTo(W / 2, H); ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function drawCar(){
+  const { x, y } = carPos();
+  if (S.invuln > 0 && Math.floor(S.t * 10) % 2 === 0) ctx.globalAlpha = 0.45;
+  // headlight cone
+  const g = ctx.createLinearGradient(0, y - 24, 0, y - 160);
+  g.addColorStop(0, 'rgba(255,240,180,.35)'); g.addColorStop(1, 'rgba(255,240,180,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(x - 9, y - 22); ctx.lineTo(x - 26, y - 150);
+  ctx.lineTo(x + 26, y - 150); ctx.lineTo(x + 9, y - 22);
+  ctx.closePath(); ctx.fill();
+  // body
+  ctx.fillStyle = '#b8433a';
+  ctx.beginPath();
+  ctx.roundRect(x - 13, y - 23, 26, 46, 6);
+  ctx.fill();
+  ctx.fillStyle = '#2a2d3a';
+  ctx.fillRect(x - 10, y - 12, 20, 10); // windshield
+  ctx.fillStyle = '#ffe9a8';
+  ctx.fillRect(x - 11, y - 23, 6, 3); ctx.fillRect(x + 5, y - 23, 6, 3); // headlights
+  ctx.fillStyle = '#ff5040';
+  ctx.fillRect(x - 11, y + 20, 6, 3); ctx.fillRect(x + 5, y + 20, 6, 3); // taillights
+  ctx.globalAlpha = 1;
+}
+
+/* teens: dark clothes, pale skin, visible sickle */
+function drawTeen(o){
+  const x = o.x, y = o.y;
+  ctx.strokeStyle = '#d9dde8'; ctx.lineWidth = 2;      // sickle blade
+  ctx.beginPath(); ctx.arc(x + 14, y - 6, 9, Math.PI * 0.2, Math.PI * 1.4); ctx.stroke();
+  ctx.fillStyle = '#6b4a2b'; ctx.fillRect(x + 10, y - 4, 3, 16); // handle
+  ctx.fillStyle = '#3c4254';                            // body
+  ctx.fillRect(x - 8, y - 10, 16, 22);
+  ctx.fillStyle = '#e8c9a8';                            // head
+  ctx.beginPath(); ctx.arc(x, y - 16, 7, 0, 7); ctx.fill();
+  ctx.fillStyle = '#111';                               // eyes
+  ctx.fillRect(x - 4, y - 18, 2, 2); ctx.fillRect(x + 2, y - 18, 2, 2);
+  ctx.fillStyle = '#c33';                               // label band (color-coded)
+  ctx.fillRect(x - 10, y + 14, 20, 4);
+  ctx.font = '10px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffdddd';
+  ctx.fillText('teen', x, y + 28);
+}
+
+/* bonus weirdos: bright silhouette + name label, starry aura */
+function drawBonus(b){
+  const x = b.x, y = b.y, s = b.type.size;
+  const bob = Math.sin(b.phase) * 2;
+  // aura
+  ctx.strokeStyle = b.type.label; ctx.globalAlpha = 0.5;
+  ctx.beginPath(); ctx.arc(x, y + bob, 20 * s, 0, 7); ctx.stroke();
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = b.type.color;
+  ctx.beginPath();                                     // body (tall figure)
+  ctx.roundRect(x - 7 * s, y - 12 * s + bob, 14 * s, 30 * s, 4);
+  ctx.fill();
+  ctx.beginPath(); ctx.arc(x, y - 16 * s + bob, 6 * s, 0, 7); ctx.fill(); // head
+  ctx.font = '11px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillStyle = b.type.label;
+  ctx.fillText(b.type.name, x, y - 24 * s + bob);
+}
+
+function drawParticles(){
+  S.particles.forEach(p => {
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.color;
+    if (p.star){
+      ctx.font = '12px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('★', p.x, p.y);
+    } else ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+  });
+  ctx.globalAlpha = 1;
+}
+function drawFloats(){
+  S.floats.forEach(f => {
+    ctx.globalAlpha = Math.min(1, f.life);
+    ctx.font = 'bold 14px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, f.x, f.y);
+  });
+  ctx.globalAlpha = 1;
+}
+
+function draw(){
+  ctx.save();
+  if (S.shake > 0){
+    ctx.translate((Math.random() - .5) * 10 * S.shake, (Math.random() - .5) * 10 * S.shake);
+  }
+  drawSky();
+  drawCornfield();
+  drawRoad();
+  S.bonuses.forEach(drawBonus);
+  S.obstacles.forEach(drawTeen);
+  drawCar();
+  drawParticles();
+  drawFloats();
+  if (flashT > 0){ ctx.fillStyle = 'rgba(255,255,240,' + (flashT * 2) + ')'; ctx.fillRect(0, 0, W, H); }
+  ctx.restore();
+}
+
+/* =====================================================================
+   SCREENS / FLOW
+   ===================================================================== */
+const $ = id => document.getElementById(id);
+
+function startGame(){
+  ensureAudio();          // create + resume inside the gesture; re-bases music on resolve
+  primeSpeech();          // unlock speechSynthesis inside the gesture; once is enough
+  // reset state
+  S.mode = 'play'; S.t = 0; S.hearts = 3; S.score = 0;
+  S.carX = W / 2; S.invuln = 1; S.shake = 0;
+  S.obstacles = []; S.bonuses = []; S.particles = []; S.floats = [];
+  S.hem = 13.7; S.hemMsg = 'let\'s go.'; msgTimer = 2;
+  S.nextOb = 1.2; S.nextBon = 2.2;
+  touchX = touchStartX = null;
+  if (window.speechSynthesis) speechSynthesis.cancel();
+  // music loop timing (also re-based when ac.resume() resolves, in case the
+  // context was still suspended when this gesture fired)
+  rebaseMusic();
+  $('startScreen').classList.add('hidden');
+  $('overScreen').classList.add('hidden');
+  $('hud').classList.remove('hidden');
+  $('topbtns').classList.remove('hidden');
+}
+function gameOver(){
+  S.mode = 'over';
+  S.best = Math.max(S.best, S.score);
+  $('finalScore').textContent = Math.floor(S.score);
+  $('finalBest').textContent = Math.floor(S.best);
+  $('overMsg').textContent = ['Ouch.','The corn wins this time.','Reversing… back to start.','Rows of teeth!'][ (Math.random() * 4) | 0 ];
+  $('overScreen').classList.remove('hidden');
+}
+function togglePause(){
+  if (S.mode === 'play'){ S.mode = 'pause'; $('pauseScreen').classList.remove('hidden'); }
+  else if (S.mode === 'pause'){ S.mode = 'play'; $('pauseScreen').classList.add('hidden'); last = performance.now(); }
+}
+$('startBtn').onclick = startGame;
+$('restartBtn').onclick = startGame;
+$('resumeBtn').onclick = togglePause;
+$('pauseBtn').onclick = togglePause;
+$('muteBtn').onclick = () => {
+  muted = !muted;
+  $('muteBtn').textContent = muted ? '🔇' : '🔊';
+  if (muted && window.speechSynthesis) speechSynthesis.cancel();   // mute also cancels speech
+};
+
+/* ---------------- main loop ---------------- */
+let last = performance.now();
+function frame(now){
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (S.mode === 'play'){
+    update(dt);
+    scheduleMusic();
+    if (ac) lyricEl.textContent = currentLyric();
+  }
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

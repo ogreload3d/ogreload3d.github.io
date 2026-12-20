@@ -1,0 +1,1554 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Santa's Holiday Bowling</title>
+<meta name="description" content="Santa bowls at ten very snarky elves. A tiny Christmas bowling game — tap to stop Santa, pull to aim, time the power. Perfect game = 300. With love from Erik.">
+<meta name="theme-color" content="#070d24">
+<style>
+  html,body{margin:0;padding:0;height:100%;background:#070d24;overflow:hidden;
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    -webkit-user-select:none;user-select:none;touch-action:none;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;}
+  canvas{display:block;box-shadow:0 0 40px rgba(0,0,0,.6);}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="480" height="800"></canvas></div>
+<script>
+"use strict";
+/* =====================================================================
+   ELF BOWLING — a cartoony flat Christmas bowling toy. Single file.
+   ---------------------------------------------------------------------
+   JUDGEMENT CALLS (made without asking):
+   - Internal resolution 480x800 (portrait), letterboxed and scaled by
+     CSS. All logic uses these coords; input is mapped through.
+   - 3-stage controls: Santa paces left-right at a brisk clip, tap to
+     stop him (timing) -> pull towards elves for angle -> release ->
+     power meter timing -> tap throws. Esc/back pill steps back.
+     Stage instructions show for the first 3 frames only.
+   - During the roll, drag or ArrowLeft/Right adds a gentle curve
+     (spin) to the ball. Forgiving spin cap, no "hook" realism.
+   - Pins ("elves") have generous circular hitboxes (r=0.16 m vs ball
+     r=0.11 m) so strikes feel achievable; chains are handled by a
+     simple elastic-ish impulse model.
+   - Scoring is recomputed from the full roll list after every ball
+     (pure function, unit-testable) instead of incrementally.
+   - Fixed timestep 1/120 s with accumulator + hitch clamp (max 0.25 s
+     of catch-up per frame, i.e. never spiral of death).
+   - Music is an original 20-bar A A B A' waltz-ish tune in C major,
+     encoded as compact [note,beats] data; 3/4 time, 150 BPM.
+   - "Elves" are the pins; the ball is a bauble; Santa is seen from
+     behind at the bottom of the screen (back view).
+   - No localStorage (privacy-first single file); the mute state and
+     last score are kept in memory only.
+   ===================================================================== */
+
+// ---------------------------------------------------------------- setup
+const W=480, H=800;
+const cvs=document.getElementById('c'), ctx=cvs.getContext('2d');
+const DPR=Math.min(window.devicePixelRatio||1,2);
+cvs.width=W*DPR; cvs.height=H*DPR;
+
+function fit(){
+  const s=Math.min(innerWidth/W, innerHeight/H);
+  cvs.style.width=(W*s)+'px'; cvs.style.height=(H*s)+'px';
+}
+addEventListener('resize',fit); fit();
+
+const clamp=(v,a,b)=>v<a?a:(v>b?b:v);
+const lerp=(a,b,t)=>a+(b-a)*t;
+const rand=(a,b)=>a+Math.random()*(b-a);
+const TAU=Math.PI*2;
+
+// ---------------------------------------------------------------- audio
+const AudioSys=(()=>{
+  let ac=null, master=null, musicGain=null, sfxGain=null;
+  let noiseBuf=null, muted=false, rollSrc=null, rollGain=null, rollFilter=null;
+  let musicTimer=null, step=0, nextTime=0;
+  const BPM=150, SPB=60/BPM;             // seconds per beat
+  // --- tune data: 20 bars, A A B A' form. [midi,beats]; 0 = rest.
+  // A (bars 0-7): catchy waltz melody, C major, 3/4.
+  const A=[ // bar: [ [note,len], ... ]  (len in beats)
+   [[64,1],[64,1],[60,1]],           // 0  E4 E4 C4
+   [[67,1],[72,1],[71,1]],           // 1  G4 C5 B4
+   [[69,1],[67,1],[64,1]],           // 2  A4 G4 E4
+   [[62,2],[0,1]],                   // 3  D4(hold) rest
+   [[64,1],[64,1],[60,1]],           // 4
+   [[67,1],[72,1],[74,1]],           // 5  G4 C5 D5
+   [[72,1],[71,1],[69,1]],           // 6  C5 B4 A4
+   [[67,1],[64,1],[62,1]]];          // 7  G4 E4 D4
+  const B=[
+   [[69,1],[69,1],[69,1]],           // 8
+   [[71,1],[72,1],[74,1]],           // 9
+   [[76,2],[74,1]],                  // 10 E5 D5
+   [[72,1],[71,1],[69,1]],           // 11
+   [[67,1],[64,1],[67,1]],           // 12
+   [[69,1],[67,1],[64,1]],           // 13
+   [[62,1],[64,1],[60,1]],           // 14
+   [[60,3]]];                        // 15 C4 hold
+  const Ap=[ // A' — variation ending
+   [[64,1],[64,1],[60,1]],
+   [[67,1],[72,1],[71,1]],
+   [[69,1],[67,1],[64,1]],
+   [[62,2],[0,1]],
+   [[64,1],[67,1],[72,1]],
+   [[71,1],[69,1],[67,1]],
+   [[69,1],[67,1],[64,1]],
+   [[60,3]]];
+  const melody=[].concat(A,B,Ap);    // 24 bars total (>=16 required)
+  // Flatten to per-16th-step events. Each bar = 3 beats = 12 steps of 1/16 beat?
+  // We schedule per beat-grid of 1/4 beat for smooth bells; melody events carry duration.
+  // Simpler + robust: precompile to absolute step index (steps of one beat) with dur.
+  function compile(tune){
+    const ev=[]; let bar=0;
+    for(const b of tune){ let beat=0;
+      for(const [n,l] of b){ if(n) ev.push({bar,beat,n,dur:l}); beat+=l; }
+      bar++; }
+    return ev;
+  }
+  const MELODY=compile(melody);
+  const TOTAL_BEATS=melody.length*3; // 3 beats per bar
+  // Bass/chord accompaniment per bar: waltz pattern (beat 0 bass, 1&2 chord).
+  const BASSROOT=[48,48,48,48,48,48,48,48, 45,45,48,48, 43,43,45,48, 48,48,48,48,48,48,48,48];
+  function start(){
+    if(ac) return;
+    ac=new (window.AudioContext||window.webkitAudioContext)();
+    master=ac.createGain(); master.gain.value=0.9; master.connect(ac.destination);
+    musicGain=ac.createGain(); musicGain.gain.value=0.5; musicGain.connect(master);
+    sfxGain=ac.createGain(); sfxGain.gain.value=0.9; sfxGain.connect(master);
+    // one shared noise buffer, cached (sleigh bells, roll, snow burst)
+    noiseBuf=ac.createBuffer(1, ac.sampleRate*1, ac.sampleRate);
+    const d=noiseBuf.getChannelData(0);
+    for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1;
+    // pre-warm: build & start a silent roll source path now
+    rollGain=ac.createGain(); rollGain.gain.value=0;
+    rollFilter=ac.createBiquadFilter(); rollFilter.type='lowpass'; rollFilter.frequency.value=400;
+    rollFilter.connect(rollGain); rollGain.connect(sfxGain);
+    rollSrc=ac.createBufferSource(); rollSrc.buffer=noiseBuf; rollSrc.loop=true;
+    rollSrc.connect(rollFilter); rollSrc.start(0);
+    step=0; nextTime=ac.currentTime+0.1;
+    musicTimer=setInterval(sched,25);
+  }
+  function sched(){
+    if(!ac) return;
+    const STEP=0.5*SPB; // schedule on half-beats
+    // skip missed steps after a stall — never fire a burst all at once
+    const now=ac.currentTime;
+    if(nextTime<now){ const miss=Math.floor((now-nextTime)/STEP); nextTime+= (miss+1)*STEP; }
+    while(nextTime<now+0.12){
+      playStep(step, nextTime);
+      step=(step+1)% (TOTAL_BEATS*2); // *2: half-beat grid
+      nextTime+=STEP;
+    }
+  }
+  function hz(m){ return 440*Math.pow(2,(m-69)/12); }
+  function bell(t,f,gain,dur){ // sleigh-bell-ish: sine + fast decay
+    const o=ac.createOscillator(), g=ac.createGain();
+    o.type='sine'; o.frequency.value=f;
+    g.gain.setValueAtTime(0.0001,t);
+    g.gain.exponentialRampToValueAtTime(gain,t+0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    o.connect(g); g.connect(musicGain); o.start(t); o.stop(t+dur+0.02);
+  }
+  function playStep(s,t){
+    const beat=Math.floor(s/2), sub=s%2;
+    const bar=Math.floor(beat/3), bib=beat%3;
+    // melody (quarter-beat grid: each note occupies dur beats)
+    for(const e of MELODY){
+      if(e.bar===bar && e.beat===bib && sub===0){
+        const f=hz(e.n), d=e.dur*SPB;
+        bell(t,f,0.16,d*0.9); bell(t,f*2,0.05,d*0.6);
+        // re-strike bell on note repeats for waltz lilt
+      }
+    }
+    // accompaniment: beat 0 = bass note, beats 1,2 = soft chord ticks
+    if(sub===0){
+      const root=BASSROOT[bar%BASSROOT.length];
+      if(bib===0){
+        const o=ac.createOscillator(), g=ac.createGain();
+        o.type='triangle'; o.frequency.value=hz(root-12);
+        g.gain.setValueAtTime(0.22,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.4);
+        o.connect(g); g.connect(musicGain); o.start(t); o.stop(t+0.45);
+        // "ching" — high bell on downbeat
+        bell(t,hz(root+12),0.07,0.25);
+      } else {
+        bell(t,hz(root+19),0.045,0.18);
+        bell(t,hz(root+24),0.035,0.15);
+      }
+    }
+    // sleigh bell shaker on every half-beat (noise burst, highpassed)
+    const n=ac.createBufferSource(); n.buffer=noiseBuf;
+    n.playbackRate.value=1;
+    const f=ac.createBiquadFilter(); f.type='bandpass'; f.frequency.value=6000; f.Q.value=1.2;
+    const g=ac.createGain();
+    const amp=(sub===0?0.05:0.028)*(bib===0?1.4:1);
+    g.gain.setValueAtTime(amp,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.09);
+    n.connect(f); f.connect(g); g.connect(musicGain);
+    n.start(t, (s*0.13)%0.9); n.stop(t+0.1);
+  }
+  return {
+    start, get ctx(){return ac;},
+    setMuted(m){ muted=m; if(master) master.gain.value=m?0:0.9; },
+    isMuted(){return muted;},
+    resume(){ if(ac&&ac.state!=='running') ac.resume().catch(()=>{}); },
+    // --- SFX ---
+    click(){ if(!ac)return; const t=ac.currentTime; bell(t,hz(84),0.12,0.12); },
+    bonk(pitch){ if(!ac)return; const t=ac.currentTime;
+      const o=ac.createOscillator(), g=ac.createGain();
+      o.type='square'; o.frequency.setValueAtTime(220*pitch,t);
+      o.frequency.exponentialRampToValueAtTime(90*pitch,t+0.12);
+      g.gain.setValueAtTime(0.25,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.15);
+      o.connect(g); g.connect(sfxGain); o.start(t); o.stop(t+0.16); },
+    thud(){ if(!ac)return; const t=ac.currentTime;
+      const n=ac.createBufferSource(); n.buffer=noiseBuf;
+      const f=ac.createBiquadFilter(); f.type='lowpass'; f.frequency.value=300;
+      const g=ac.createGain(); g.gain.setValueAtTime(0.5,t);
+      g.gain.exponentialRampToValueAtTime(0.001,t+0.2);
+      n.connect(f); f.connect(g); g.connect(sfxGain); n.start(t); n.stop(t+0.22); },
+    slide(){ if(!ac)return; const t=ac.currentTime;
+      const o=ac.createOscillator(), g=ac.createGain();
+      o.type='sawtooth';
+      o.frequency.setValueAtTime(300,t); o.frequency.linearRampToValueAtTime(180,t+0.5);
+      g.gain.setValueAtTime(0.12,t); g.gain.exponentialRampToValueAtTime(0.001,t+0.55);
+      o.connect(g); g.connect(sfxGain); o.start(t); o.stop(t+0.56); },
+    jingle(){ if(!ac)return; const t=ac.currentTime;
+      [72,76,79,84].forEach((n,i)=>bell(t+i*0.09,hz(n),0.14,0.25)); },
+    pop(){ if(!ac)return; const t=ac.currentTime; // firework burst
+      const n=ac.createBufferSource(); n.buffer=noiseBuf;
+      const f=ac.createBiquadFilter(); f.type='bandpass'; f.frequency.value=900;
+      const g=ac.createGain(); g.gain.setValueAtTime(0.32,t);
+      g.gain.exponentialRampToValueAtTime(0.001,t+0.4);
+      n.connect(f); f.connect(g); g.connect(sfxGain); n.start(t); n.stop(t+0.42); },
+    rollSet(on,speed){ if(!ac||!rollGain)return;
+      const target=on?0.16:0;
+      rollGain.gain.setTargetAtTime(target,ac.currentTime,0.08);
+      rollFilter.frequency.setTargetAtTime(250+speed*60,ac.currentTime,0.1); },
+    tick(dt){ if(muted||!ac)return; }
+  };
+})();
+
+// ---------------------------------------------------------------- geometry
+// Lane is modelled in metres: x lateral (0 = centre), z depth 0..LANE_LEN.
+const LANE_LEN=18.0, LANE_HALF=0.65, BALL_R=0.11, ELF_R=0.16;
+// perspective projection: z=0 (near, bottom) .. LANE_LEN (far, top)
+function proj(x,z){
+  const t=z/LANE_LEN;                 // 0 near .. 1 far
+  const s=lerp(1,0.58,t);             // gentle shrink — cozy short lane
+  const y=lerp(655,335,t);            // screen y of lane surface line
+  return {x:W/2 + x*260*s, y, s};
+}
+const HORIZON=340;                    // snow-ground line, matches proj far y
+// elf formation (row 0 = closest to bowler)
+function rackPositions(){
+  const pts=[], dz=0.36, dx=0.37;
+  for(let row=0;row<4;row++)
+    for(let i=0;i<=row;i++)
+      pts.push({x:(i-row/2)*dx, z:LANE_LEN-1.75+row*dz});
+  return pts; // 10 points, head pin first (row 0)
+}
+
+// ---------------------------------------------------------------- state
+const S={
+  mode:'menu',            // menu | aim | power | roll | settle | reset | over
+  t:0,                    // sim clock (s), advanced by fixed steps only
+  frame:0, ballInFrame:0, // 0-indexed frame, ball 1/2 (or 3 in frame 10)
+  rolls:[],               // full roll history (pins knocked that ball)
+  frames:Array.from({length:10},()=>[]), // rolls per frame for scorecard
+  santaX:-0.5, paceDir:1, aimA:0, stage:'position', // Santa paces -0.5..0.5 m until tap; aim angle rad (0 = straight)
+  power:0, powerDir:1,
+  ball:null,              // {x,z,vx,vz,spin,rot}
+  elves:[], particles:[], bubbles:[], banner:null,
+  snow:[], lights:[],
+  tallyT:0, msgT:0, msg:'',
+  reindeer:{mood:'idle', t:0},
+  swing:0,                // throwing-arm pose 0=backswing .. 1=follow-through
+  chatT:0.8, lastChat:'', // idle elf chatter timer + last line (no repeats)
+  fireworks:[], fwT:0, overT:0, // perfect-game fireworks + ending-screen clock
+  scoreAnim:{shown:0,target:0},
+  muted:false, started:false
+};
+function initSnow(){
+  S.snow=[]; for(let i=0;i<70;i++)
+    S.snow.push({x:Math.random()*W,y:Math.random()*H,v:rand(20,60),r:rand(1,3),ph:rand(0,TAU)});
+  S.lights=[]; for(let i=0;i<14;i++)
+    S.lights.push({x:20+i*(W-40)/13, y:26+Math.sin(i*1.1)*10, c:['#ff4040','#ffd23f','#3fd2ff','#5dff67'][i%4], ph:rand(0,TAU)});
+}
+initSnow();
+
+const TAUNTS={
+  hit:['Hey!','My hat!','Oof!','Eek!','Woah!','Rudolph, help me!','Tell HR!','My spleen!'],
+  gutter:['HA!','The gutter sends regards','Aim is a construct','We live another frame','Bold strategy, boss'],
+  survivor:['Still standing, baby','I\'m the main character','Not today, Santa','Built different'],
+  idle:[
+    'Nice list after this, right?','This wasn\'t in the job ad','I make toys, not targets',
+    'HR will hear about this','Overtime better be double','He\'s pacing again...',
+    'Aim for Dave, he\'s new','I didn\'t sign up for this','Union break when?',
+    'My chiropractor loves this','Santa owes me cocoa','I was promised desk work',
+    'Standing here was HIS idea','Naughty list? For HIM.','Great, bowling season again',
+    'I have a family, you know','This counts as cardio, right?','He throws like my grandma',
+    'Grandma is actually lethal','Dodgeball rules? No? Okay','My hat insurance lapsed',
+    'One day I\'ll be the ball','Someday, revenge. Someday.','Is it January yet?',
+    'The reindeer just watches','Snowman gets to just stand','Why is it always bowling',
+    'Brrr!','Yule be sorry!','This is elf abuse, probably']
+};
+const IDLE_ANIMS=['bob','wave','shiver'];
+
+function resetRack(standing){
+  const pts=rackPositions();
+  S.elves=pts.map((p,i)=>({
+    home:p, x:p.x, z:p.z, standing:true, alive:true,
+    vx:0, vz:0, rot:0, spin:0, flying:false, landed:false, landT:0, fallRot:null,
+    idle:IDLE_ANIMS[i%3], ph:rand(0,TAU), bubble:null, bubbleT:0,
+    prevStanding: standing? standing[i] : true
+  }));
+}
+function newGame(){
+  S.frame=0; S.ballInFrame=0; S.rolls=[];
+  S.frames=Array.from({length:10},()=>[]);
+  S.santaX=-0.5; S.paceDir=1; S.aimA=0; S.stage='position'; S.power=0; S.ball=null; S.swing=0;
+  S.particles=[]; S.bubbles=[]; S.banner=null; S.fireworks=[]; S.fwT=0; S.overT=0;
+  S.scoreAnim={shown:0,target:0};
+  resetRack(null);
+  S.mode='aim'; S.started=true;
+  AudioSys.start(); AudioSys.resume();
+}
+
+// ---------------------------------------------------------------- scoring
+// Pure: given a flat list of roll pin-falls, compute frame scores + total.
+function scoreRolls(rolls){
+  let i=0, total=0; const marks=[];
+  for(let f=0; f<10; f++){
+    const a=rolls[i], b=rolls[i+1];
+    if(a===undefined){ marks.push(null); continue; }
+    if(f<9){
+      if(a===10){ marks.push({strike:true}); total+=10+(rolls[i+1]??0)+(rolls[i+2]??0); i+=1; }
+      else if(a+b===10){ marks.push({spare:true}); total+=10+(rolls[i+2]??0); i+=2; }
+      else { marks.push({open:true}); total+=a+(b??0); i+=2; }
+    } else {
+      marks.push({}); total+= (a??0)+(b??0); i+=2;
+      if(a===10||a+b===10){ total+=(rolls[i]??0); i+=1; }
+    }
+  }
+  return {total, marks};
+}
+// cumulative frame scores for the scorecard (null = not yet computable)
+function frameScores(rolls){
+  const out=[]; let cum=0;
+  let i=0;
+  for(let f=0;f<10;f++){
+    const a=rolls[i];
+    if(a===undefined){ out.push(null); continue; }
+    let done=false, pts=0;
+    if(f<9){
+      if(a===10){ const n1=rolls[i+1],n2=rolls[i+2];
+        if(n1!==undefined&&n2!==undefined){ pts=10+n1+n2; done=true; } i+=1; }
+      else{ const b=rolls[i+1];
+        if(b!==undefined){ if(a+b===10){ const n=rolls[i+2];
+            if(n!==undefined){ pts=10+n; done=true; } }
+          else { pts=a+b; done=true; } i+=2; } }
+    } else {
+      const b=rolls[i+1], c=rolls[i+2];
+      const full = a===10 ? 3 : (a+b===10?3:2);
+      if(rolls.slice(i).length>=full){ pts=rolls.slice(i,i+full).reduce((x,y)=>x+y,0); done=true; }
+    }
+    if(done){ cum+=pts; out.push(cum); } else out.push(null);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- input
+const keys={};
+addEventListener('keydown',e=>{
+  if(e.repeat) return;
+  keys[e.code]=true;
+  audioUnlock();
+  if(e.code==='KeyM'){ S.muted=!S.muted; AudioSys.setMuted(S.muted); }
+  if(e.code==='Space'){ e.preventDefault(); primary(); }
+  if(e.code==='Escape'||e.code==='Backspace'){ e.preventDefault(); stageBack(); }
+  if(e.code==='ArrowUp'||e.code==='ArrowDown') e.preventDefault();
+});
+addEventListener('keyup',e=>{ keys[e.code]=false; });
+
+let dragId=null, dragX0=0, dragY0=0, dragSX=0, dragSA=0, dragging=false, lastDragX=0, dragMoved=0, downConsumed=false;
+function toGame(ev){
+  const r=cvs.getBoundingClientRect();
+  return { x:(ev.clientX-r.left)/r.width*W, y:(ev.clientY-r.top)/r.height*H };
+}
+function primary(){ // 3-stage: position -> tap -> angle -> tap -> power -> tap throw
+  if(S.mode==='menu'){ newGame(); AudioSys.click(); }
+  else if(S.mode==='aim'&&S.stage==='position'){ S.stage='angle'; AudioSys.click(); }
+  else if(S.mode==='aim'&&S.stage==='angle'){ S.mode='power'; S.power=0; S.powerDir=1; AudioSys.click(); }
+  else if(S.mode==='power'){ throwBall(); }
+  else if(S.mode==='over'){ newGame(); AudioSys.click(); }
+}
+function stageBack(){
+  if(S.mode==='power'){ S.mode='aim'; S.stage='angle'; S.power=0; AudioSys.click(); return true; }
+  if(S.mode==='aim'&&S.stage==='angle'){ S.stage='position'; AudioSys.click(); return true; }
+  return false;
+}
+function pointerDown(ev){
+  audioUnlock();
+  const p=toGame(ev);
+  dragId=ev.pointerId; dragX0=p.x; dragY0=p.y;
+  dragSX=S.santaX; dragSA=S.aimA; dragging=true; lastDragX=p.x; dragMoved=0;
+  downConsumed=false;
+  // Timing stages fire on the press, not the release, so the tap lands
+  // where the player meant it. Back-pill taps still go through pointerUp.
+  const onBackPill=p.x<96&&p.y>52&&p.y<104;
+  if(!onBackPill && ((S.mode==='aim'&&S.stage==='position')||S.mode==='power')){
+    primary(); downConsumed=true;
+  }
+}
+function pointerMove(ev){
+  if(!dragging||ev.pointerId!==dragId) return;
+  const p=toGame(ev);
+  dragMoved=Math.max(dragMoved, Math.hypot(p.x-dragX0,p.y-dragY0));
+  if(S.mode==='aim'&&S.stage==='angle'){
+    // pull towards the elves: horizontal lean of the pull sets angle/curve
+    const dx=p.x-dragX0, dy=Math.max(0,dragY0-p.y);
+    S.aimA=clamp(dragSA+dx/700, -0.16, 0.16);
+    S.pullLen=Math.min(1,Math.hypot(dx,dy)/180);
+  } else if(S.mode==='roll' && S.ball){
+    S.ball.spin=clamp(S.ball.spin+(p.x-lastDragX)*0.0009, -1.2, 1.2);
+  }
+  lastDragX=p.x;
+}
+function pointerUp(ev){
+  if(ev.pointerId!==dragId) return;
+  dragging=false; dragId=null;
+  if(downConsumed){ downConsumed=false; return; } // timing tap already fired
+  const p=toGame(ev);
+  if(dragMoved<8 && p.x<96 && p.y>52 && p.y<104 && stageBack()) return; // back pill
+  if(dragMoved<8) primary(); // tap confirms stage / throws at power
+  else if(S.mode==='aim'&&S.stage==='angle') primary(); // release pull -> power meter
+  // position stage already locked on pointer-down (timing)
+}
+cvs.addEventListener('pointerdown',pointerDown);
+addEventListener('pointermove',pointerMove);
+addEventListener('pointerup',pointerUp);
+addEventListener('pointercancel',pointerUp);
+
+function audioUnlock(){
+  const st=AudioSys.ctx&&AudioSys.ctx.state;
+  if(st==='suspended'||st==='interrupted') AudioSys.resume();
+}
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden) AudioSys.resume(); });
+
+// ---------------------------------------------------------------- game flow
+function throwBall(){
+  const speed=lerp(6.5,11.5,S.power);
+  S.ball={ x:S.santaX, z:0, vz:speed*Math.cos(S.aimA), vx:speed*Math.sin(S.aimA),
+           spin:0, rot:0, gutter:false, gutterSide:0 };
+  S.stoodBefore=S.elves.filter(e=>e.standing).length;
+  S.mode='roll'; S.tallyT=0; S.banner=null;
+  AudioSys.rollSet(true,speed);
+  AudioSys.slide();
+}
+function knockedCount(){ return S.elves.filter(e=>!e.standing).length; }
+
+function ballDone(){
+  if(S.mode!=='roll') return;              // fires exactly once per throw
+  // called when ball leaves play; elves keep simulating until settle
+  AudioSys.rollSet(false,0);
+  S.mode='settle'; S.tallyT=0;
+  S.ball=null;
+}
+function settleDone(){
+  const standingAfter=S.elves.filter(e=>e.standing).length;
+  const k=S.stoodBefore - standingAfter;   // pins knocked by THIS ball only (delta)
+  recordRoll(k);
+  // reindeer + bubble reactions
+  if(k===10 && lastBallWasFirst()) bigBanner('STRIKE!','#ff4040');
+  else if(k>0) bigBanner(k>=7?'NICE!':'Nice try!','#3fd2ff');
+  else bigBanner('GUTTER!','#ffd23f');
+  const mood = k===10?'excited' : (k===0?'sad':'idle');
+  S.reindeer={mood,t:0};
+  const survivors=S.elves.filter(e=>e.standing);
+  if(survivors.length&&k===0) say(pick(survivors),pick(TAUNTS.gutter),2.4);
+  else if(survivors.length&&k>=7) say(pick(survivors),pick(TAUNTS.survivor),2.4);
+  S.tallyT=0; if(S.mode!=='over') S.mode='reset'; S.msgT=1.4;
+  AudioSys.jingle();
+}
+function lastBallWasFirst(){
+  if(S.frame<9) return S.ballInFrame===0;
+  return S.ballInFrame===0 && S.rolls.slice(-2).length>=1 &&
+         !(S.frame===9 && S.ballInFrame<2 && !S.frames[9].length);
+}
+function recordRoll(k){
+  S.rolls.push(k);
+  const f=S.frames[S.frame];
+  f.push(k);
+  // advance frame / ball
+  if(S.frame<9){
+    if(S.ballInFrame===0 && k===10){ nextFrame(); }
+    else if(S.ballInFrame===0){ S.ballInFrame=1; S.mode='reset'; }
+    else nextFrame();
+  } else { // 10th frame
+    const b=S.ballInFrame;
+    if(b===0){ S.ballInFrame=1; }
+    else if(b===1){
+      const f10=S.frames[9];
+      if(f10[0]===10 || f10[0]+f10[1]===10) S.ballInFrame=2; // strike OR spare → third ball
+      else nextFrame();                                   // open → done after 2
+    }
+    else nextFrame();
+  }
+  if(S.mode!=='reset'){
+    // nextFrame may set mode elsewhere; default reset
+    if(S.mode==='settle') S.mode='reset';
+  }
+  const {total}=scoreRolls(S.rolls);
+  S.scoreAnim.target=total;
+}
+function nextFrame(){
+  S.frame++; S.ballInFrame=0;
+  if(S.frame>=10){ S.mode='over'; S.msgT=0; }
+}
+function gameOver(){ S.mode='over'; }
+
+// ---------------------------------------------------------------- physics (fixed step)
+const DT=1/120;
+function stepPhysics(dt){
+  const b=S.ball;
+  if(b){
+    // curve control from spin (small, forgiving)
+    b.vx += b.spin*dt*0.9;
+    b.vx = clamp(b.vx,-1.4,1.4);
+    b.x += b.vx*dt; b.z += b.vz*dt; b.rot += b.vz*dt*4;
+    // gutter check
+    if(!b.gutter && Math.abs(b.x)>LANE_HALF){
+      b.gutter=true; b.gutterSide=Math.sign(b.x);
+      AudioSys.slide();
+    }
+    if(b.gutter){ b.x=lerp(b.x,b.gutterSide*(LANE_HALF+0.09),dt*8); b.vx=0; }
+    // ball vs elves
+    for(const e of S.elves){
+      if(!e.standing) continue;
+      const dx=e.x-b.x, dz=e.z-b.z;
+      const d2=dx*dx+dz*dz, rr=(BALL_R+ELF_R)*(golfLeniency());
+      if(d2 < rr*rr && b.z<LANE_LEN-0.05){
+        const d=Math.sqrt(d2)||0.001;
+        const nx=dx/d, nz=dz/d;
+        const sp=Math.hypot(b.vx,b.vz);
+        e.flying=true; e.standing=false;
+        e.vx=nx*sp*0.55+rand(-0.4,0.4);
+        e.vz=nz*sp*0.45+rand(0,0.6);
+        e.spin=rand(-9,9);
+        // ball deflection + slowdown (forgiving)
+        b.vx += nx*sp*0.12; b.vz*=0.96;
+        AudioSys.bonk(rand(0.8,1.4));
+        puff(e);
+        say(e, pick(TAUNTS.hit));
+      }
+    }
+    if(S.mode==='roll' && (b.z>LANE_LEN+0.4 || Math.abs(b.x)>LANE_HALF+0.35)){ ballDone(); }
+  }
+  // elves physics
+  let moving=false;
+  for(const e of S.elves){
+    if(e.flying && !e.landed){
+      moving=true;
+      e.x+=e.vx*dt; e.z+=e.vz*dt;
+      e.vz-=3.2*dt;             // "height" via vz going negative = landing
+      e.rot+=e.spin*dt;
+      if(e.z<e.home.z-0.05 && e.vz<0){ /* keep simple: land on timer */ }
+      e.landT+=dt;
+      if(e.landT>0.35){
+        // Stay fallen: steer onto the nearest side before landing, so by
+        // the score announcement every knocked elf is already down and
+        // never rotates back upright. Small offset = each pose its own.
+        if(e.fallRot===null){
+          const k=Math.round((e.rot-Math.PI/2)/Math.PI);
+          e.fallRot=Math.PI/2+k*Math.PI+clamp(e.spin,-9,9)*0.012;
+        }
+        e.rot+=clamp(e.fallRot-e.rot,-dt*14,dt*14);
+      }
+      if(e.landT>0.55){ e.landed=true; e.flying=false; }
+    } else if(e.landed && !e.standing && e.fallRot!==null){
+      // Ease into the resting pose, then hold it through settle/score/reset
+      // until afterReset() clears fallen elves between balls.
+      e.rot+=clamp(e.fallRot-e.rot,-dt*8,dt*8);
+    }
+  }
+  // chain: flying elf vs standing elf
+  for(const a of S.elves){
+    if(!a.flying) continue;
+    for(const e of S.elves){
+      if(e===a||!e.standing) continue;
+      const dx=e.x-a.x, dz=e.z-a.z, d2=dx*dx+dz*dz;
+      const rr=(ELF_R*1.7)*(ELF_R*1.7);
+      if(d2<rr){
+        const d=Math.sqrt(d2)||0.001, nx=dx/d, nz=dz/d;
+        const sp=Math.hypot(a.vx,a.vz);
+        if(sp>0.8){
+          e.flying=true; e.standing=false;
+          e.vx=nx*sp*0.6+rand(-0.3,0.3); e.vz=nz*sp*0.5; e.spin=rand(-8,8);
+          e.landT=0; AudioSys.bonk(rand(0.9,1.5)); puff(e);
+          a.vx*=0.5; a.vz*=0.5;
+        }
+      }
+    }
+  }
+  // particles
+  for(const p of S.particles){
+    p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=p.g*dt; p.life-=dt;
+  }
+  S.particles=S.particles.filter(p=>p.life>0);
+  // snow (screen space, cheap)
+  for(const f of S.snow){
+    f.y+=f.v*dt; f.x+=Math.sin(S.t*2+f.ph)*12*dt;
+    if(f.y>H){ f.y=-4; f.x=Math.random()*W; }
+  }
+  return moving;
+}
+function golfLeniency(){ return 1.15; } // forgiving hitbox multiplier
+
+function puff(e){
+  const p=proj(e.x,e.z);
+  for(let i=0;i<8;i++)
+    S.particles.push({x:p.x,y:p.y-10*p.s,vx:rand(-60,60),vy:rand(-90,-20),g:160,
+      life:rand(0.3,0.7),r:rand(2,4)*p.s+1,c:'#ffffff'});
+}
+function bigBanner(text,color){ S.banner={text,color,t:0}; }
+function say(e,text,dur=1.6){ e.bubble=text; e.bubbleT=dur; }
+function pick(a){ return a[Math.floor(Math.random()*a.length)]; }
+
+// ---------------------------------------------------------------- update (fixed timestep)
+let acc=0, lastT=performance.now();
+const HITCH=0.25; // max catch-up seconds per frame
+function frameLoop(now){
+  requestAnimationFrame(frameLoop);
+  let dt=(now-lastT)/1000; lastT=now;
+  if(dt>HITCH) dt=HITCH;                 // hitch clamp
+  acc+=dt;
+  let steps=0;
+  while(acc>=DT && steps<300){ update(DT); acc-=DT; steps++; }
+  render();
+}
+function update(dt){
+  S.t+=dt;
+  // score tally animation
+  if(S.scoreAnim.shown<S.scoreAnim.target)
+    S.scoreAnim.shown=Math.min(S.scoreAnim.target,S.scoreAnim.shown+dt*40);
+  S.reindeer.t+=dt;
+  if(S.banner){ S.banner.t+=dt; if(S.banner.t>1.6) S.banner=null; }
+  // reindeer celebration is finite: 3 hops, then back to idle
+  if(S.reindeer.mood==='excited' && S.reindeer.t>1.2) S.reindeer.mood='idle';
+  // Santa's throwing-arm swing eases toward its target pose
+  const swingTarget = S.mode==='power'? S.power
+    : (S.mode==='roll'||S.mode==='settle')? 1
+    : S.mode==='reset'? 0.35 : 0;
+  S.swing += (swingTarget-S.swing)*Math.min(1,dt*10);
+  if(S.mode==='over'){ S.overT+=dt; updateFireworks(dt); } else S.overT=0;
+  // speech bubbles decay in every mode (aim has no physics steps)
+  for(const e of S.elves){ if(e.bubbleT>0) e.bubbleT-=dt; }
+  // idle elf chatter: snark while Santa lines up, max 2 bubbles at once
+  if(S.mode==='aim'||S.mode==='power'||S.mode==='reset'){
+    S.chatT-=dt;
+    if(S.chatT<=0){
+      S.chatT=rand(1.1,2.1);
+      const talking=S.elves.filter(e=>e.bubbleT>0);
+      const quiet=S.elves.filter(e=>e.standing&&e.bubbleT<=0&&
+        talking.every(t=>Math.abs(t.home.x-e.home.x)>0.35)); // no overlapping bubbles
+      if(talking.length<2&&quiet.length){
+        let line=pick(TAUNTS.idle);
+        if(line===S.lastChat) line=pick(TAUNTS.idle);
+        S.lastChat=line;
+        say(pick(quiet),line,2.8);
+      }
+    }
+  }
+  switch(S.mode){
+    case 'aim': case 'power':{
+      if(S.mode==='aim'&&S.stage==='position'){
+        // Santa paces left-right at a brisk clip; tap stops him (timing)
+        S.santaX+=S.paceDir*1.1*dt;
+        if(S.santaX>0.5){ S.santaX=0.5; S.paceDir=-1; }
+        if(S.santaX<-0.5){ S.santaX=-0.5; S.paceDir=1; }
+      } else if(S.mode==='aim'&&S.stage==='angle'){
+        if(keys.ArrowLeft)  S.aimA=clamp(S.aimA-0.35*dt,-0.16,0.16);
+        if(keys.ArrowRight) S.aimA=clamp(S.aimA+0.35*dt,-0.16,0.16);
+        if(keys.ArrowUp)    S.aimA=clamp(S.aimA+0.5*dt,-0.16,0.16);
+        if(keys.ArrowDown)  S.aimA=clamp(S.aimA-0.5*dt,-0.16,0.16);
+      }
+      if(S.mode==='power'){
+        S.power+=S.powerDir*1.4*dt;
+        if(S.power>=1){S.power=1;S.powerDir=-1;} if(S.power<=0){S.power=0;S.powerDir=1;}
+      }
+      break; }
+    case 'roll':{
+      if(keys.ArrowLeft && S.ball)  S.ball.spin=clamp(S.ball.spin-1.2*dt,-1.2,1.2);
+      if(keys.ArrowRight&& S.ball)  S.ball.spin=clamp(S.ball.spin+1.2*dt,-1.2,1.2);
+      const moving=stepPhysics(dt);
+      break; }
+    case 'settle':{
+      stepPhysics(dt);
+      S.tallyT+=dt;
+      const still=!S.elves.some(e=>e.flying);
+      if(S.tallyT>0.6 && still) settleDone();
+      break; }
+    case 'reset':{
+      S.msgT-=dt;
+      // little idle animations while waiting
+      stepPhysics(dt);
+      if(S.msgT<=0){
+        if(S.mode==='reset'){
+          // decide next: new ball or new rack
+          afterReset();
+        }
+      }
+      break; }
+    case 'over': break;
+  }
+}
+function afterReset(){
+  if(S.mode==='over' || S.frame>=10){ return; }
+  // New ball of a frame (incl. fresh rack after strike/spare): stand the rack up.
+  // Otherwise (ball 2/3, incl. splits): clear the fallen elves off the lane,
+  // only the standing targets remain.
+  const allDown=S.elves.every(e=>!e.standing);
+  if(S.ballInFrame===0 || allDown){
+    resetRack(null);
+    for(const e of S.elves){ e.popT=rand(0,0.3); }
+  } else {
+    S.elves=S.elves.filter(e=>e.standing);
+  }
+  S.mode='aim'; S.stage='position'; S.power=0; S.ball=null;
+  S.santaX=-0.5; S.paceDir=1; // Santa resumes pacing from the left
+}
+
+// ---------------------------------------------------------------- rendering helpers
+function roundRect(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+}
+function outline(w){ ctx.lineWidth=w; ctx.strokeStyle='#1b1230'; ctx.lineJoin='round'; ctx.stroke(); }
+
+// ---------------------------------------------------------------- scene
+function sparkle(x,y,r,a){
+  if(a<=0.02) return;
+  ctx.globalAlpha=a; ctx.fillStyle='#ffffff';
+  ctx.beginPath();
+  ctx.moveTo(x,y-r); ctx.quadraticCurveTo(x,y,x+r,y); ctx.quadraticCurveTo(x,y,x,y+r);
+  ctx.quadraticCurveTo(x,y,x-r,y); ctx.quadraticCurveTo(x,y,x,y-r); ctx.fill();
+  ctx.globalAlpha=1;
+}
+function drawTree(x,baseY,h,decor){
+  const tw=h*0.11, th=h*0.13;
+  ctx.fillStyle='#6b4423';
+  ctx.fillRect(x-tw/2,baseY-th,tw,th+3); outline(2);
+  const tiers=[[baseY-th-h*0.16, baseY-th, h*0.30],
+               [baseY-th-h*0.42, baseY-th-h*0.14, h*0.24],
+               [baseY-th-h*0.66, baseY-th-h*0.36, h*0.18],
+               [baseY-th-h*0.88, baseY-th-h*0.58, h*0.13]];
+  for(let i=0;i<tiers.length;i++){
+    const ty=tiers[i][0], by=tiers[i][1], hw=tiers[i][2];
+    ctx.beginPath();
+    ctx.moveTo(x,ty);
+    ctx.quadraticCurveTo(x+hw*0.55,(ty+by)/2, x+hw,by-4);
+    const n=4;
+    for(let k=0;k<n;k++){
+      const x0=x+hw-(2*hw)*k/n, x1=x+hw-(2*hw)*(k+1)/n;
+      ctx.quadraticCurveTo((x0+x1)/2, by+5, x1, by-3);
+    }
+    ctx.quadraticCurveTo(x-hw*0.55,(ty+by)/2, x,ty);
+    ctx.closePath();
+    ctx.fillStyle=i%2?'#1d8a3e':'#166f33'; ctx.fill(); outline(2.5);
+    // snow dusting along the tier edge
+    ctx.strokeStyle='rgba(255,255,255,0.85)'; ctx.lineWidth=2;
+    ctx.beginPath();
+    ctx.moveTo(x+hw*0.8,by-5);
+    for(let k=0;k<3;k++){
+      const x0=x+hw*0.8-hw*0.5*k, x1=x+hw*0.8-hw*0.5*(k+1);
+      ctx.quadraticCurveTo((x0+x1)/2, by+2, x1, by-5);
+    }
+    ctx.stroke();
+  }
+  if(decor){
+    // garland zig-zag
+    ctx.strokeStyle='#ffd23f'; ctx.lineWidth=1.5;
+    ctx.beginPath();
+    const g0=baseY-th-h*0.30;
+    ctx.moveTo(x-h*0.16,g0);
+    for(let k=1;k<=4;k++) ctx.lineTo(x-h*0.16+k*h*0.08, g0+(k%2?h*0.05:0));
+    ctx.stroke();
+    // baubles
+    const cols=['#ff4040','#3fd2ff','#ffd23f','#ff7ab8'];
+    for(let k=0;k<4;k++){
+      const a=k*1.7+0.6;
+      ctx.fillStyle=cols[k%4];
+      ctx.beginPath();
+      ctx.arc(x+Math.cos(a)*h*0.13, baseY-th-h*0.18-k*h*0.13, h*0.035,0,TAU);
+      ctx.fill();
+    }
+  }
+  if(h>90){ // gold star on the big trees
+    const sy=baseY-th-h*0.88-h*0.05, r=h*0.06;
+    ctx.fillStyle='#ffd23f';
+    ctx.beginPath();
+    for(let i=0;i<10;i++){
+      const rr=i%2?r*0.45:r, aa=-Math.PI/2+i*Math.PI/5;
+      const px=x+Math.cos(aa)*rr, py=sy+Math.sin(aa)*rr;
+      if(i) ctx.lineTo(px,py); else ctx.moveTo(px,py);
+    }
+    ctx.closePath(); ctx.fill(); outline(1.5);
+  }
+}
+function drawScene(){
+  // ---- sky: deep blue up top, teal/purple glow at the horizon ----
+  const sky=ctx.createLinearGradient(0,0,0,HORIZON+40);
+  sky.addColorStop(0,'#0a1230'); sky.addColorStop(0.55,'#14315c');
+  sky.addColorStop(0.85,'#1d5a6b'); sky.addColorStop(1,'#5b3f7a');
+  ctx.fillStyle=sky; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#0a1230'; ctx.fillRect(0,HORIZON+38,W,H-HORIZON-38);
+  // ---- aurora ribbons ----
+  const ribbons=[{y:92,amp:26,f:0.021,sp:0.5,c1:'#54ff9f',c2:'#b48cff',a:0.20},
+                 {y:150,amp:34,f:0.016,sp:0.35,c1:'#3fe8c8',c2:'#ff8ad0',a:0.16},
+                 {y:205,amp:22,f:0.026,sp:0.62,c1:'#6cffb0',c2:'#7a9dff',a:0.12}];
+  for(const r of ribbons){
+    ctx.beginPath();
+    for(let x=-8;x<=W+8;x+=16)
+      ctx.lineTo(x, r.y+Math.sin(x*r.f+S.t*r.sp)*r.amp+Math.sin(x*r.f*0.37+S.t*r.sp*0.6)*r.amp*0.6);
+    for(let x=W+8;x>=-8;x-=16)
+      ctx.lineTo(x, r.y+44+Math.sin(x*r.f+S.t*r.sp)*r.amp+Math.sin(x*r.f*0.37+S.t*r.sp*0.6)*r.amp*0.6);
+    ctx.closePath();
+    const g=ctx.createLinearGradient(0,r.y-40,0,r.y+56);
+    g.addColorStop(0,'rgba(0,0,0,0)'); g.addColorStop(0.35,r.c1); g.addColorStop(1,r.c2);
+    ctx.globalAlpha=r.a; ctx.fillStyle=g; ctx.fill(); ctx.globalAlpha=1;
+  }
+  // ---- moon + soft glow ----
+  const mg=ctx.createRadialGradient(392,86,10,392,86,70);
+  mg.addColorStop(0,'rgba(255,246,216,0.55)'); mg.addColorStop(1,'rgba(255,246,216,0)');
+  ctx.fillStyle=mg; ctx.beginPath(); ctx.arc(392,86,70,0,TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(392,86,40,0,TAU); ctx.fillStyle='#fff6d8'; ctx.fill();
+  ctx.beginPath(); ctx.arc(380,78,9,0,TAU); ctx.fillStyle='#e8dcb8'; ctx.fill();
+  ctx.beginPath(); ctx.arc(402,96,6,0,TAU); ctx.fill();
+  // ---- stars ----
+  ctx.fillStyle='#ffffff';
+  for(let i=0;i<24;i++){ const x=(i*97+13)%W, y=(i*61+7)%190;
+    if(Math.hypot(x-392,y-86)>60){ ctx.globalAlpha=0.5+0.5*Math.sin(S.t*2+i); ctx.fillRect(x,y,2,2);} }
+  ctx.globalAlpha=1;
+  // ---- workshops (snow roofs, lit windows) ----
+  ctx.fillStyle='#2a3560';
+  ctx.beginPath();
+  ctx.moveTo(0,HORIZON-8); ctx.lineTo(0,232); ctx.lineTo(60,232); ctx.lineTo(75,208);
+  ctx.lineTo(90,232); ctx.lineTo(150,232); ctx.lineTo(150,HORIZON-8); ctx.closePath(); ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(300,HORIZON-8); ctx.lineTo(300,224); ctx.lineTo(340,196); ctx.lineTo(380,224);
+  ctx.lineTo(380,HORIZON-8); ctx.closePath(); ctx.fill();
+  // chimney + smoke (puffs rise, grow, drift and fade on a smooth cycle)
+  ctx.fillStyle='#232c52'; ctx.fillRect(352,184,16,32);
+  ctx.fillStyle='#eef4ff'; roundRect(349,180,22,7,3); ctx.fill(); // snow cap
+  for(let i=0;i<5;i++){
+    const ph=((S.t*0.28)+(i/5))%1;                    // 0 at chimney, 1 dissipated
+    const px=360+Math.sin(ph*5+i*1.7)*3+ph*12;        // gentle drift right
+    const py=178-ph*48;
+    ctx.fillStyle=`rgba(225,232,250,${(0.42*(1-ph)).toFixed(3)})`;
+    ctx.beginPath(); ctx.arc(px,py,3.5+ph*7.5,0,TAU); ctx.fill();
+  }
+  // snow on roofs
+  ctx.fillStyle='#eef4ff';
+  ctx.beginPath(); ctx.moveTo(0,232); ctx.lineTo(60,232); ctx.lineTo(75,208); ctx.lineTo(90,232); ctx.lineTo(150,232);
+  ctx.lineTo(150,226); ctx.lineTo(90,226); ctx.lineTo(75,204); ctx.lineTo(60,226); ctx.lineTo(0,226); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(300,224); ctx.lineTo(340,196); ctx.lineTo(380,224);
+  ctx.lineTo(380,218); ctx.lineTo(340,190); ctx.lineTo(300,218); ctx.closePath(); ctx.fill();
+  // warm lit windows
+  ctx.fillStyle='#ffcf5e';
+  ctx.fillRect(18,244,12,12); ctx.fillRect(112,244,12,12); ctx.fillRect(318,238,12,12); ctx.fillRect(352,238,12,12);
+  ctx.strokeStyle='#1b1230'; ctx.lineWidth=1.5;
+  for(const wnd of [[18,244],[112,244],[318,238],[352,238]]) ctx.strokeRect(wnd[0],wnd[1],12,12);
+  // christmas lights: three sagging swag strands strung across the top
+  {
+    const cols=['#ff4040','#ffd23f','#3fd2ff','#5dff67','#ff8ad0'];
+    const strands=[{y:6,sag:24,n:19,ph:0},{y:34,sag:28,n:17,ph:2.1},{y:60,sag:20,n:15,ph:4.2}];
+    const wireY=(st,x)=>st.y+st.sag*Math.sin(Math.PI*((x/160)%1));
+    for(const st of strands){
+      ctx.beginPath();
+      for(let x=0;x<=W;x+=8) ctx.lineTo(x,wireY(st,x));
+      ctx.strokeStyle='rgba(10,14,34,0.85)'; ctx.lineWidth=2; ctx.stroke();
+      for(let i=0;i<st.n;i++){
+        const bx=8+i*(W-16)/(st.n-1), by=wireY(st,bx);
+        const tw=0.65+0.35*Math.sin(S.t*3.2+st.ph+i*1.37);
+        ctx.fillStyle='#1b1230'; ctx.fillRect(bx-1.5,by,3,5);      // socket
+        ctx.globalAlpha=0.30*tw; ctx.fillStyle=cols[i%5];          // glow
+        ctx.beginPath(); ctx.arc(bx,by+10,10,0,TAU); ctx.fill();
+        ctx.globalAlpha=tw;                                        // bulb
+        ctx.beginPath(); ctx.arc(bx,by+10,4.6,0,TAU); ctx.fill();
+        ctx.globalAlpha=1;
+      }
+    }
+  }
+  // ---- snow ground (meets the new far end of the lane) ----
+  ctx.fillStyle='#eef4ff';
+  ctx.beginPath(); ctx.moveTo(0,HORIZON+6);
+  for(let x=0;x<=W;x+=40) ctx.lineTo(x+20,HORIZON-6);
+  ctx.lineTo(W,HORIZON+6); ctx.lineTo(W,H); ctx.lineTo(0,H); ctx.closePath(); ctx.fill();
+  // trees: small plain ones at the tree line, big decorated ones flanking the lane
+  for(const tx of [96,240,384]) drawTree(tx, HORIZON+8, 58, false);
+  drawTree(52, HORIZON+14, 132, true);
+  drawTree(428, HORIZON+14, 148, true);
+  // sparkles twinkling on the snow
+  for(let i=0;i<16;i++){
+    const sx=(i*131+29)%W, sy=HORIZON+16+((i*67)%300), a=0.5+0.5*Math.sin(S.t*2.4+i*1.9);
+    sparkle(sx,sy,3+(i%3), a*0.9);
+  }
+  // ---- lane (wood, perspective) ----
+  const nL=proj(-LANE_HALF,0), nR=proj(LANE_HALF,0), fL=proj(-LANE_HALF,LANE_LEN), fR=proj(LANE_HALF,LANE_LEN);
+  ctx.beginPath(); ctx.moveTo(nL.x,nL.y); ctx.lineTo(nR.x,nR.y);
+  ctx.lineTo(fR.x,fR.y); ctx.lineTo(fL.x,fL.y); ctx.closePath();
+  ctx.fillStyle='#a06a33'; ctx.fill();
+  ctx.strokeStyle='#5d3a17'; ctx.lineWidth=3; ctx.stroke();
+  // plank lines
+  ctx.strokeStyle='rgba(0,0,0,0.18)'; ctx.lineWidth=1.5;
+  for(let i=-2;i<=2;i++){
+    const a=proj(i*0.2,0), b=proj(i*0.2,LANE_LEN);
+    ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();
+  }
+  // lane arrows + dots near the foul line
+  ctx.fillStyle='rgba(93,58,23,0.55)';
+  for(const ax of [-0.3,-0.15,0,0.15,0.3]){
+    const p=proj(ax,4.2);
+    ctx.beginPath(); ctx.moveTo(p.x,p.y-14); ctx.lineTo(p.x-5,p.y); ctx.lineTo(p.x+5,p.y); ctx.closePath(); ctx.fill();
+  }
+  for(const dx2 of [-0.4,-0.2,0.2,0.4]){
+    const p=proj(dx2,2.6);
+    ctx.beginPath(); ctx.arc(p.x,p.y,3,0,TAU); ctx.fill();
+  }
+  // candy-cane gutters
+  for(const side of [-1,1]){
+    for(let z=0;z<LANE_LEN;z+=0.5){
+      const p1=proj(side*(LANE_HALF+0.06),z), p2=proj(side*(LANE_HALF+0.06),z+0.5);
+      ctx.beginPath(); ctx.moveTo(p1.x,p1.y); ctx.lineTo(p2.x,p2.y);
+      ctx.strokeStyle=(Math.floor(z/0.5)%2)?'#ff3b3b':'#ffffff';
+      ctx.lineWidth=8*lerp(1,0.6,z/LANE_LEN); ctx.lineCap='round'; ctx.stroke();
+    }
+  }
+  // foul line
+  {
+    const p1=proj(-LANE_HALF,0.55), p2=proj(LANE_HALF,0.55);
+    ctx.strokeStyle='rgba(224,49,49,0.8)'; ctx.lineWidth=4;
+    ctx.beginPath(); ctx.moveTo(p1.x,p1.y); ctx.lineTo(p2.x,p2.y); ctx.stroke();
+  }
+  // snow piles at the pin deck
+  for(let i=0;i<5;i++){
+    const p=proj(-0.7+i*0.35,LANE_LEN+0.3);
+    ctx.fillStyle='#ffffff';
+    ctx.beginPath(); ctx.ellipse(p.x,p.y,30*p.s,12*p.s,0,0,TAU); ctx.fill();
+    sparkle(p.x-8*p.s,p.y-3*p.s,3,0.5+0.5*Math.sin(S.t*3+i*2));
+  }
+}
+
+function drawReindeer(){
+  // bigger, foreground-left spectator (Erik: bring it forward)
+  const x=64, y=548, s=2.5;
+  const hop=(S.reindeer.mood==='excited' && S.reindeer.t<1.2)
+    ? Math.abs(Math.sin(S.reindeer.t/1.2*3*Math.PI))*9 : 0; // exactly 3 hops
+  ctx.save(); ctx.translate(x,y);
+  ctx.fillStyle='rgba(20,30,70,0.25)'; ctx.beginPath();
+  ctx.ellipse(0,2,24-hop*0.7,5,0,0,TAU); ctx.fill(); // shadow stays on the snow
+  ctx.translate(0,-hop); ctx.scale(s,s);
+  // legs
+  ctx.fillStyle='#6e451f';
+  roundRect(-13,-16,6,16,3); ctx.fill(); roundRect(7,-16,6,16,3); ctx.fill();
+  ctx.fillStyle='#3b2410'; roundRect(-14,-4,8,4,2); ctx.fill(); roundRect(6,-4,8,4,2); ctx.fill();
+  // body + belly + collar bell
+  ctx.fillStyle='#8a5a2b'; ctx.beginPath(); ctx.ellipse(0,-24,19,12,0,0,TAU); ctx.fill(); outline(2);
+  ctx.fillStyle='#c99a63'; ctx.beginPath(); ctx.ellipse(2,-20,12,7,0,0,TAU); ctx.fill();
+  ctx.fillStyle='#e03131'; roundRect(8,-38,10,6,3); ctx.fill(); outline(1.5);
+  ctx.fillStyle='#ffd23f'; ctx.beginPath(); ctx.arc(13,-31,3.5,0,TAU); ctx.fill(); outline(1.5);
+  // tail
+  ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(-19,-28,5,0,TAU); ctx.fill(); outline(1.5);
+  // head (profile, looking at lane)
+  ctx.fillStyle='#8a5a2b'; ctx.beginPath(); ctx.ellipse(20,-42,11,9,0.3,0,TAU); ctx.fill(); outline(2);
+  ctx.fillStyle='#c99a63'; ctx.beginPath(); ctx.ellipse(27,-38,6,5,0.3,0,TAU); ctx.fill();
+  // antlers
+  ctx.strokeStyle='#5d3a17'; ctx.lineWidth=3; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(15,-49); ctx.lineTo(9,-64); ctx.moveTo(12,-57); ctx.lineTo(4,-61); ctx.moveTo(11,-62); ctx.lineTo(13,-70);
+  ctx.moveTo(22,-50); ctx.lineTo(24,-66); ctx.moveTo(23,-58); ctx.lineTo(30,-63); ctx.stroke();
+  // ear, eye, glowing nose
+  ctx.fillStyle='#8a5a2b'; ctx.beginPath(); ctx.ellipse(11,-44,6,3.5,-0.6,0,TAU); ctx.fill(); outline(1.5);
+  ctx.fillStyle='#1b1230'; ctx.beginPath(); ctx.arc(21,-45,2,0,TAU); ctx.fill();
+  ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(21.7,-45.7,0.8,0,TAU); ctx.fill();
+  const ng=ctx.createRadialGradient(32,-39,1,32,-39,10);
+  ng.addColorStop(0,'rgba(255,80,80,0.9)'); ng.addColorStop(1,'rgba(255,80,80,0)');
+  ctx.fillStyle=ng; ctx.beginPath(); ctx.arc(32,-39,10,0,TAU); ctx.fill();
+  ctx.fillStyle='#ff3b3b'; ctx.beginPath(); ctx.arc(32,-39,4,0,TAU); ctx.fill(); outline(1.5);
+  if(S.reindeer.mood==='sad'){ ctx.strokeStyle='#1b1230'; ctx.lineWidth=1.6;
+    ctx.beginPath(); ctx.moveTo(18,-50); ctx.lineTo(24,-48); ctx.stroke(); }
+  ctx.restore();
+}
+function drawSnowman(){
+  const x=424, y=566, bob=Math.sin(S.t*2.2)*2;
+  ctx.save(); ctx.translate(x,y);
+  ctx.fillStyle='rgba(20,30,70,0.25)'; ctx.beginPath(); ctx.ellipse(0,3,34,7,0,0,TAU); ctx.fill();
+  ctx.fillStyle='#fff';
+  ctx.beginPath(); ctx.arc(0,-26,30,0,TAU); ctx.fill(); outline(2.5);
+  ctx.beginPath(); ctx.arc(0,-68+bob,21,0,TAU); ctx.fill(); outline(2.5);
+  ctx.beginPath(); ctx.arc(0,-98+bob,15,0,TAU); ctx.fill(); outline(2.5);
+  // twig arms (one waving)
+  ctx.strokeStyle='#5d3a17'; ctx.lineWidth=4; ctx.lineCap='round';
+  ctx.beginPath(); ctx.moveTo(-18,-72+bob); ctx.lineTo(-42,-88+bob); ctx.moveTo(-34,-82+bob); ctx.lineTo(-44,-78+bob); ctx.stroke();
+  const wa=Math.sin(S.t*5)*8;
+  ctx.beginPath(); ctx.moveTo(18,-72+bob); ctx.lineTo(40,-96+bob+wa); ctx.moveTo(34,-88+bob+wa*0.7); ctx.lineTo(46,-92+bob+wa); ctx.stroke();
+  // coal buttons/eyes/smile, carrot nose, rosy cheeks
+  ctx.fillStyle='#1b1230';
+  for(const by of [-76,-64,-40,-26]){ ctx.beginPath(); ctx.arc(0,by+bob*(by<-50?1:0),2.6,0,TAU); ctx.fill(); }
+  ctx.beginPath(); ctx.arc(-5,-102+bob,2.2,0,TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(5,-102+bob,2.2,0,TAU); ctx.fill();
+  ctx.fillStyle='#ff8c1a'; ctx.beginPath(); ctx.moveTo(0,-98+bob); ctx.lineTo(20,-94+bob); ctx.lineTo(0,-93+bob); ctx.closePath(); ctx.fill(); outline(1.5);
+  ctx.strokeStyle='#1b1230'; ctx.lineWidth=1.6;
+  ctx.beginPath(); ctx.arc(0,-94+bob,7,0.3,Math.PI-0.6); ctx.stroke();
+  ctx.fillStyle='#ff8fa3'; ctx.beginPath(); ctx.arc(-9,-95+bob,3.4,0,TAU); ctx.fill();
+  // scarf + bobble hat
+  ctx.fillStyle='#2f9e44'; roundRect(-14,-88+bob,28,8,4); ctx.fill(); outline(2);
+  ctx.fillRect(6,-84+bob,8,20); outline(1.5);
+  ctx.fillStyle='#e03131'; ctx.beginPath(); ctx.arc(0,-108+bob,15,Math.PI,TAU); ctx.fill(); outline(2);
+  ctx.fillStyle='#fff'; roundRect(-16,-112+bob,32,7,3.5); ctx.fill(); outline(2);
+  ctx.beginPath(); ctx.arc(0,-124+bob,6,0,TAU); ctx.fill(); outline(2);
+  ctx.restore();
+}
+function drawElf(e){
+  const p=proj(e.x,e.z);
+  const s=p.s*2.2;
+  ctx.save();
+  let bob=0, lean=0;
+  if(e.standing){
+    const ph=S.t*3+e.ph;
+    if(e.idle==='bob') bob=Math.sin(ph)*1.5;
+    if(e.idle==='shiver') bob=Math.sin(ph*6)*0.7;
+    if(e.idle==='wave') lean=Math.sin(ph)*0.06;
+    if(e.popT>0){ e.popT-=0.016; bob=-(e.popT)*40; }
+  }
+  ctx.translate(p.x,p.y+bob);
+  // Fallen elves keep their rotation (flying, landing, and resting alike);
+  // only standing elves use the idle lean.
+  ctx.rotate(e.standing?lean:e.rot);
+  ctx.scale(s,s);
+  // boots
+  ctx.fillStyle='#3b2410';
+  roundRect(-7,-5,6,5,2); ctx.fill();
+  roundRect(1,-5,6,5,2); ctx.fill();
+  // body (green suit)
+  ctx.fillStyle='#2f9e44';
+  roundRect(-8,-22,16,17,5); ctx.fill(); outline(2);
+  // belt + gold buckle
+  ctx.fillStyle='#1b1230'; ctx.fillRect(-8,-12,16,3.5);
+  ctx.fillStyle='#ffd23f'; ctx.fillRect(-2.5,-12,5,3.5);
+  // scarf
+  ctx.fillStyle='#e03131'; ctx.fillRect(-7,-22,14,3.5);
+  ctx.fillRect(4,-22,3.5,8);
+  // resting arm (left)
+  ctx.fillStyle='#2f9e44'; roundRect(-11,-20,4,10,2); ctx.fill(); outline(1.5);
+  ctx.fillStyle='#ffd9b3'; ctx.beginPath(); ctx.arc(-9,-10,2.5,0,TAU); ctx.fill();
+  // head
+  ctx.fillStyle='#ffd9b3';
+  ctx.beginPath(); ctx.arc(0,-29,8,0,TAU); ctx.fill(); outline(2);
+  // pointy ears
+  ctx.beginPath(); ctx.moveTo(-7,-30); ctx.lineTo(-12,-33); ctx.lineTo(-7,-26); ctx.closePath(); ctx.fill(); outline(1.5);
+  ctx.beginPath(); ctx.moveTo(7,-30); ctx.lineTo(12,-33); ctx.lineTo(7,-26); ctx.closePath(); ctx.fill(); outline(1.5);
+  // rosy cheeks
+  ctx.fillStyle='#ff8fa3';
+  ctx.beginPath(); ctx.arc(-4.5,-27,2.2,0,TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(4.5,-27,2.2,0,TAU); ctx.fill();
+  // eyes with highlights
+  ctx.fillStyle='#1b1230';
+  ctx.beginPath(); ctx.arc(-3,-31,1.7,0,TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(3,-31,1.7,0,TAU); ctx.fill();
+  ctx.fillStyle='#fff';
+  ctx.beginPath(); ctx.arc(-2.5,-31.6,0.7,0,TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(3.5,-31.6,0.7,0,TAU); ctx.fill();
+  // smile
+  ctx.strokeStyle='#1b1230'; ctx.lineWidth=1.2;
+  ctx.beginPath(); ctx.arc(0,-27.5,3,0.25,Math.PI-0.25); ctx.stroke();
+  // hat with fur brim + pompom
+  ctx.fillStyle='#2f9e44';
+  ctx.beginPath(); ctx.moveTo(-8,-34); ctx.quadraticCurveTo(-4,-48,3,-46); ctx.lineTo(8,-34); ctx.closePath(); ctx.fill(); outline(2);
+  ctx.fillStyle='#fff';
+  roundRect(-9,-37,18,4,2); ctx.fill(); outline(1.5);
+  ctx.beginPath(); ctx.arc(4,-46,3,0,TAU); ctx.fill(); outline(1.5);
+  // waving arm (right)
+  if(e.standing&&e.idle==='wave'){
+    const a=Math.sin(S.t*8+e.ph)*0.6;
+    ctx.save(); ctx.translate(8,-19); ctx.rotate(-0.8+a);
+    ctx.fillStyle='#2f9e44'; roundRect(0,-2.5,10,5,2.5); ctx.fill(); outline(1.5);
+    ctx.fillStyle='#ffd9b3'; ctx.beginPath(); ctx.arc(10,0,3,0,TAU); ctx.fill();
+    ctx.restore();
+  }
+  ctx.restore();
+  // speech bubble (above the big head)
+  if(e.bubble && e.bubbleT>0){
+    const by=p.y-58*s;
+    ctx.font=`bold ${Math.max(12,10*s)}px system-ui`;
+    const w=ctx.measureText(e.bubble).width+12;
+    const bx=clamp(p.x,w/2+4,W-w/2-4); // long snark stays on-screen
+    ctx.globalAlpha=Math.min(1,e.bubbleT/0.4);
+    ctx.fillStyle='#fff';
+    roundRect(bx-w/2,by-16,w,24,9); ctx.fill(); outline(2);
+    const tx=clamp(p.x,bx-w/2+10,bx+w/2-10);
+    ctx.beginPath(); ctx.moveTo(tx-4,by+8); ctx.lineTo(tx+4,by+8); ctx.lineTo(tx,by+15); ctx.closePath();
+    ctx.fillStyle='#fff'; ctx.fill();
+    ctx.fillStyle='#1b1230'; ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(e.bubble,bx,by-3);
+    ctx.globalAlpha=1;
+  }
+}
+function drawBall(){
+  const b=S.ball; if(!b) return;
+  const p=proj(b.x,b.z);
+  const r=18*p.s+5;
+  ctx.save(); ctx.translate(p.x,p.y-r*0.6); ctx.rotate(b.rot);
+  ctx.fillStyle='#d6336c';
+  ctx.beginPath(); ctx.arc(0,0,r,0,TAU); ctx.fill(); outline(3);
+  ctx.fillStyle='#fff';
+  for(let i=0;i<3;i++){ const a=i*TAU/3;
+    ctx.beginPath(); ctx.arc(Math.cos(a)*r*0.5,Math.sin(a)*r*0.5,r*0.22,0,TAU); ctx.fill(); }
+  ctx.restore();
+}
+function drawSanta(){
+  // Santa in a bowling delivery stride, 3/4 side view facing down-lane
+  // (screen-right). Smaller + slimmer than the adult-round build: planted
+  // front leg bent, trailing leg kicked back toe-down, torso leaning into
+  // the throw, balance arm flung back, throwing arm swinging from
+  // backswing (S.swing=0) through release to follow-through (S.swing=1),
+  // tracking the power meter while it runs.
+  const p=proj(S.santaX,0.15);
+  const x=clamp(p.x,84,W-84), y=732;
+  const pacing=S.mode==='aim'&&S.stage==='position';
+  const lean=(S.mode==='power'? 0.05+S.power*0.06 : (S.stage==='angle'? 0.05 : 0.02))
+             +(pacing? S.paceDir*0.045 : 0);
+  const breathe=Math.sin(S.t*2.2)*0.8;
+  const paceBob=pacing? Math.abs(Math.sin(S.t*11))*3 : 0; // brisk shuffle
+  ctx.save(); ctx.translate(x,y);
+  ctx.fillStyle='rgba(20,30,70,0.30)';
+  ctx.beginPath(); ctx.ellipse(0,3,58,9,0,0,TAU); ctx.fill();
+  ctx.translate(0,-paceBob);
+  ctx.scale(1.42,1.42);
+  ctx.lineCap='round'; ctx.lineJoin='round';
+  const limb=(pts,w,c,edge)=>{ const trace=()=>{ ctx.beginPath();
+      ctx.moveTo(pts[0][0],pts[0][1]);
+      for(let i=1;i<pts.length;i++) ctx.lineTo(pts[i][0],pts[i][1]); };
+    if(edge){ ctx.strokeStyle='#1b1230'; ctx.lineWidth=w+3.5; trace(); ctx.stroke(); }
+    ctx.strokeStyle=c; ctx.lineWidth=w; trace(); ctx.stroke(); };
+  const glove=(gx,gy,r)=>{ ctx.fillStyle='#343a40';
+    ctx.beginPath(); ctx.arc(gx,gy,r,0,TAU); ctx.fill(); outline(2); };
+  const cuff=(cx,cy,r)=>{ ctx.fillStyle='#fff';
+    ctx.beginPath(); ctx.arc(cx,cy,r,0,TAU); ctx.fill(); outline(2); };
+
+  // ---- legs: front leg planted + bent, trailing leg kicked back ----
+  limb([[-3,-58],[-20,-37],[-35,-13]],12,'#b01e1e');          // trailing leg
+  limb([[3,-58],[18,-35],[20,-11]],13,'#c22626');             // front leg
+  // trailing boot, toe dragging behind
+  ctx.save(); ctx.translate(-35,-11); ctx.rotate(0.55);
+  ctx.fillStyle='#212529'; roundRect(-23,-6,25,11,5); ctx.fill(); outline(2.5);
+  ctx.fillStyle='#fff'; roundRect(-6,-10,13,6,3); ctx.fill(); outline(2);
+  ctx.restore();
+  // front boot planted, toe down-lane
+  ctx.fillStyle='#212529'; roundRect(12,-13,27,11,5); ctx.fill(); outline(2.5);
+  ctx.fillStyle='#fff'; roundRect(13,-18,16,7,3.5); ctx.fill(); outline(2);
+
+  // ---- upper body, leaning into the throw as one unit ----
+  ctx.save(); ctx.translate(0,-56); ctx.rotate(lean); ctx.translate(0,56+breathe*0.4);
+
+  // balance arm flung back-up (behind torso)
+  limb([[-8,-104],[-27,-97],[-37,-111]],11,'#c22626',true);
+  cuff(-34,-107,6); glove(-39,-113,6);
+
+  // coat: slimmer torso, modest belly, skirt over the hips
+  ctx.fillStyle='#e03131';
+  ctx.beginPath();
+  ctx.moveTo(-12,-110);                                   // back shoulder
+  ctx.quadraticCurveTo(-19,-86,-20,-66);                  // back
+  ctx.quadraticCurveTo(-21,-54,-14,-51);                  // coat skirt, back
+  ctx.quadraticCurveTo(2,-47,16,-50);                     // hem
+  ctx.quadraticCurveTo(23,-54,23,-70);                    // front skirt
+  ctx.quadraticCurveTo(25,-84,20,-99);                    // belly -> chest
+  ctx.quadraticCurveTo(17,-110,8,-113);                   // front shoulder
+  ctx.quadraticCurveTo(-3,-116,-12,-110);                 // neckline
+  ctx.closePath(); ctx.fill(); outline(3);
+  // fur hem
+  ctx.fillStyle='#fff'; roundRect(-20,-57,42,8,4); ctx.fill(); outline(2);
+  // centre fur trim down the front
+  ctx.strokeStyle='#fff'; ctx.lineWidth=7;
+  ctx.beginPath(); ctx.moveTo(9,-111);
+  ctx.quadraticCurveTo(15,-86,11,-58); ctx.stroke();
+  // belt square across the waist, gold buckle at the front
+  ctx.fillStyle='#1b1230';
+  ctx.beginPath(); ctx.moveTo(-20,-83); ctx.lineTo(23,-79);
+  ctx.lineTo(23,-68); ctx.lineTo(-20,-72); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#ffd23f'; roundRect(6,-82,16,14,2); ctx.fill(); outline(2.5);
+  ctx.fillStyle='#1b1230'; ctx.fillRect(11,-78,6,6);
+
+  // ---- head: profile looking down-lane, beard over the chest ----
+  ctx.fillStyle='#e3eaf6';                                // beard mass
+  ctx.beginPath();
+  ctx.moveTo(0,-137);
+  ctx.quadraticCurveTo(-8,-114,-3,-95);
+  ctx.quadraticCurveTo(1,-105,5,-90);                     // beard point
+  ctx.quadraticCurveTo(10,-102,16,-91);
+  ctx.quadraticCurveTo(22,-104,21,-121);
+  ctx.quadraticCurveTo(21,-135,13,-141);
+  ctx.quadraticCurveTo(5,-145,0,-137);
+  ctx.closePath(); ctx.fill(); outline(2.5);
+  ctx.fillStyle='#ffd9b3';                                // face
+  ctx.beginPath(); ctx.arc(12,-131,13.5,0,TAU); ctx.fill(); outline(2.5);
+  ctx.beginPath(); ctx.arc(3,-130,4,0,TAU); ctx.fill(); outline(2);   // ear
+  ctx.beginPath(); ctx.ellipse(25.5,-128,5.5,4.4,0.2,0,TAU); ctx.fill(); outline(2); // nose
+  ctx.fillStyle='#ff8fa3'; ctx.globalAlpha=0.75;          // cheek
+  ctx.beginPath(); ctx.arc(19,-124,4,0,TAU); ctx.fill(); ctx.globalAlpha=1;
+  ctx.fillStyle='#1b1230';                                // eye
+  ctx.beginPath(); ctx.arc(18,-134,2.3,0,TAU); ctx.fill();
+  ctx.fillStyle='#fff';
+  ctx.beginPath(); ctx.arc(18.8,-134.8,0.85,0,TAU); ctx.fill();
+  ctx.strokeStyle='#e3eaf6'; ctx.lineWidth=3.6;           // bushy brow
+  ctx.beginPath(); ctx.moveTo(13,-139); ctx.lineTo(21,-138); ctx.stroke();
+  ctx.fillStyle='#e3eaf6';                                // moustache
+  ctx.beginPath(); ctx.ellipse(17,-120,9,4,0.25,0,TAU); ctx.fill(); outline(1.5);
+
+  // ---- hat: wide base, crown rising then flopping back, pompom on tip ----
+  ctx.fillStyle='#e03131';
+  ctx.beginPath();
+  ctx.moveTo(24,-141);                                    // front base
+  ctx.quadraticCurveTo(22,-160,10,-165);                  // front of crown
+  ctx.quadraticCurveTo(-2,-169,-11,-162);                 // over the top, flopping back
+  ctx.quadraticCurveTo(-18,-157,-15,-151);                // tip underside
+  ctx.quadraticCurveTo(-6,-149,-2,-142);                  // back base
+  ctx.quadraticCurveTo(10,-138,24,-141);                  // base seam
+  ctx.closePath(); ctx.fill(); outline(2.5);
+  ctx.strokeStyle='rgba(27,18,48,0.35)'; ctx.lineWidth=2; // fold crease
+  ctx.beginPath(); ctx.moveTo(9,-163);
+  ctx.quadraticCurveTo(0,-156,-6,-150); ctx.stroke();
+  ctx.fillStyle='#fff';                                   // pompom
+  ctx.beginPath(); ctx.arc(-17,-155,6.5,0,TAU); ctx.fill(); outline(2);
+  ctx.save(); ctx.translate(11,-141); ctx.rotate(-0.10);  // fur brim band
+  ctx.fillStyle='#fff'; roundRect(-16,-5,33,10,5); ctx.fill(); outline(2);
+  ctx.restore();
+
+  // ---- throwing arm: backswing -> release -> follow-through ----
+  const v=clamp(S.swing,0,1);
+  const K=[ // [elbow, hand, ball] keyframes
+    [[-6,-86],[-18,-64],[-23,-53]],                       // backswing, ball behind hip
+    [[20,-84],[28,-60],[32,-49]],                         // swinging down past the leg
+    [[32,-92],[44,-110],[50,-117]]];                      // follow-through, hand high
+  const seg=v<0.5?0:1, u=v<0.5?v*2:(v-0.5)*2;
+  const mix=(a,b)=>[lerp(a[0],b[0],u),lerp(a[1],b[1],u)];
+  const elbow=mix(K[seg][0],K[seg+1][0]);
+  const hand=mix(K[seg][1],K[seg+1][1]);
+  const ballP=mix(K[seg][2],K[seg+1][2]);
+  limb([[12,-105],elbow,hand],12,'#e03131',true);
+  ctx.fillStyle='#e03131';                                // shoulder cap
+  ctx.beginPath(); ctx.arc(12,-105,7.5,0,TAU); ctx.fill();
+  if(S.mode==='aim'||S.mode==='power'||S.mode==='menu'){
+    ctx.fillStyle='#d6336c';                              // bauble ball in hand
+    ctx.beginPath(); ctx.arc(ballP[0],ballP[1],12.5,0,TAU); ctx.fill(); outline(2.5);
+    ctx.fillStyle='#fff';
+    for(const d of [[-4,-4],[4,-3],[0,4]]){
+      ctx.beginPath(); ctx.arc(ballP[0]+d[0],ballP[1]+d[1],2.4,0,TAU); ctx.fill(); }
+  }
+  cuff(lerp(elbow[0],hand[0],0.8),lerp(elbow[1],hand[1],0.8),6.5);
+  glove(hand[0],hand[1],6.5);
+
+  ctx.restore(); // upper body
+  ctx.restore(); // santa
+  // ---- aim hint: just two dots, and never while Santa is pacing ----
+  if((S.mode==='aim'&&S.stage==='angle')||S.mode==='power'){
+    for(let i=1;i<=2;i++){
+      const z=i*1.5, xx=S.santaX+Math.tan(S.aimA)*z;
+      const q=proj(xx,z);
+      ctx.globalAlpha=i===1?0.9:0.5;
+      ctx.fillStyle=i===1?'#ffd23f':'#fff';
+      ctx.beginPath(); ctx.arc(q.x,q.y-8*q.s,(i===1?6:4.5)*q.s,0,TAU); ctx.fill();
+      ctx.globalAlpha=1;
+    }
+  }
+  // power meter
+  if(S.mode==='power'){
+    const mx=432,my=560,mh=140;
+    ctx.fillStyle='#101a3a'; roundRect(mx-10,my-6,20,mh+12,8); ctx.fill(); outline(2);
+    const hh=mh*S.power;
+    ctx.fillStyle=S.power>0.85?'#ff4040':(S.power>0.5?'#ffd23f':'#5dff67');
+    ctx.fillRect(mx-7,my+mh-hh,14,hh);
+    ctx.font='bold 13px system-ui'; ctx.fillStyle='#fff'; ctx.textAlign='center';
+    ctx.fillText('POWER',mx,my+mh+18);
+  }
+  drawStagePrompt();
+}
+function drawStagePrompt(){
+  if(S.mode!=='aim'&&S.mode!=='power') return;
+  if(S.frame<3){ // instructions retire after the first 3 rounds
+    const txt=S.mode==='power'?'3 · Tap to throw!':
+      S.stage==='position'?'1 · Tap to stop Santa!':'2 · Pull towards the elves · release';
+    ctx.font='bold 16px system-ui'; ctx.textAlign='center';
+    const w=ctx.measureText(txt).width+28;
+    ctx.fillStyle='rgba(10,16,40,0.85)'; roundRect(W/2-w/2,58,w,34,17); ctx.fill(); outline(2);
+    ctx.fillStyle='#fff'; ctx.fillText(txt,W/2,80);
+  }
+  if(S.mode==='power'||S.stage==='angle'){ // back pill (tap target in pointerUp)
+    ctx.fillStyle='rgba(10,16,40,0.85)'; roundRect(10,58,76,34,17); ctx.fill(); outline(2);
+    ctx.fillStyle='#9fe8ff'; ctx.font='bold 15px system-ui'; ctx.fillText('‹ back',48,80);
+  }
+}
+function drawParticles(){
+  for(const p of S.particles){
+    ctx.globalAlpha=clamp(p.life*2,0,1);
+    ctx.fillStyle=p.c; ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,TAU); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+}
+function drawSnowFront(){
+  ctx.fillStyle='#fff';
+  for(const f of S.snow){ ctx.globalAlpha=0.8; ctx.beginPath(); ctx.arc(f.x,f.y,f.r,0,TAU); ctx.fill(); }
+  ctx.globalAlpha=1;
+}
+
+// ---------------------------------------------------------------- scorecard
+function drawScorecard(){
+  const cw=W/10, ch=44, y=H-ch-6;
+  ctx.fillStyle='rgba(10,16,40,0.92)';
+  ctx.fillRect(0,y-2,W,ch+8);
+  const fs=frameScores(S.rolls);
+  for(let f=0;f<10;f++){
+    const x=f*cw;
+    ctx.strokeStyle='#3a4a8a'; ctx.lineWidth=1.5;
+    ctx.strokeRect(x,y,cw,ch);
+    ctx.font='bold 10px system-ui'; ctx.fillStyle='#8fa3e8'; ctx.textAlign='center';
+    ctx.fillText(f+1,x+cw/2,y+11);
+    // roll pips
+    const rolls=S.frames[f]||[];
+    ctx.font='bold 12px system-ui'; ctx.fillStyle='#fff';
+    let txt='', sub='';
+    if(f<9){
+      if(rolls[0]===10) txt='X';
+      else{
+        if(rolls[0]!==undefined) txt+=rolls[0]===0?'–':rolls[0];
+        if(rolls[1]!==undefined) txt+=' '+(rolls[1]===10?'X':(rolls[0]+rolls[1]===10?'/':(rolls[1]===0?'–':rolls[1])));
+      }
+      if(fs[f]!==null) sub=String(fs[f]);
+    } else {
+      txt=rolls.map(r=>r===10?'X':(r===0?'–':r)).join(' ');
+      if(fs[f]!==null) sub=String(fs[f]);
+    }
+    ctx.font='bold 11px system-ui';
+    ctx.fillText(txt,x+cw/2,y+25);
+    if(sub){ ctx.font='bold 13px system-ui'; ctx.fillStyle='#ffd23f';
+      ctx.fillText(sub,x+cw/2,y+39); }
+  }
+  // big total
+  ctx.font='bold 15px system-ui'; ctx.fillStyle='#fff'; ctx.textAlign='left';
+  const bonusPending=fs.some((v,f)=>v===null&&(S.frames[f]||[]).length>0);
+  ctx.fillText('SCORE  '+Math.round(S.scoreAnim.shown)+(bonusPending?' + bonus…':''), 8, y-8);
+}
+
+// ---------------------------------------------------------------- overlays
+function candyPattern(){
+  const c=document.createElement('canvas'); c.width=c.height=36;
+  const g=c.getContext('2d');
+  g.fillStyle='#fff'; g.fillRect(0,0,36,36);
+  g.strokeStyle='#e03131'; g.lineWidth=13;
+  for(let i=-1;i<3;i++){ g.beginPath(); g.moveTo(i*36-12,40); g.lineTo(i*36+24,-4); g.stroke(); }
+  return ctx.createPattern(c,'repeat');
+}
+function titleLine(text,y,size,rot){
+  ctx.save(); ctx.translate(W/2,y); ctx.rotate(rot);
+  ctx.font=`900 ${size}px system-ui`; ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.lineJoin='round';
+  ctx.strokeStyle='#1b1230'; ctx.lineWidth=size*0.22; ctx.strokeText(text,0,4);
+  ctx.fillStyle=candyPattern(); ctx.fillText(text,0,0);
+  ctx.strokeStyle='rgba(27,18,48,0.85)'; ctx.lineWidth=2; ctx.strokeText(text,0,0);
+  // snow caps along the top of the lettering
+  const w=ctx.measureText(text).width;
+  ctx.fillStyle='#fff';
+  for(let x=-w/2+8;x<w/2-4;x+=22){
+    ctx.beginPath(); ctx.ellipse(x,-size*0.40,11,5.5,0,Math.PI,TAU); ctx.fill();
+  }
+  ctx.restore();
+}
+const SERIF="Georgia,'Palatino Linotype','Book Antiqua',serif";
+function drawHolly(x,y,rot,flip=1,s=1){
+  ctx.save(); ctx.translate(x,y); ctx.rotate(rot); ctx.scale(flip*s,s);
+  ctx.fillStyle='#2f9e44';
+  for(const a of [-0.7,0,0.7]){ ctx.save(); ctx.rotate(a);
+    ctx.beginPath(); ctx.ellipse(16,0,17,7,0,0,TAU); ctx.fill(); outline(2); ctx.restore(); }
+  ctx.fillStyle='#ff3b3b';
+  for(const b of [[0,0],[9,7],[-8,8]]){ ctx.beginPath(); ctx.arc(b[0],b[1],6,0,TAU); ctx.fill(); outline(2); }
+  ctx.restore();
+}
+function updateFireworks(dt){
+  if(scoreRolls(S.rolls).total!==300) return; // only a perfect game gets the show
+  S.fwT-=dt;
+  if(S.fwT<=0){
+    S.fwT=rand(0.35,0.7);
+    const cols=['#ff4040','#ffd23f','#3fd2ff','#5dff67','#ff8ad0','#b48cff'];
+    S.fireworks.push({kind:'rocket',x:rand(60,W-60),y:H-40,vx:rand(-25,25),
+      vy:rand(-640,-540),ty:rand(90,300),color:pick(cols)});
+  }
+  const next=[];
+  for(const f of S.fireworks){
+    if(f.kind==='rocket'){
+      f.x+=f.vx*dt; f.y+=f.vy*dt; f.vy+=300*dt;
+      if(f.y<=f.ty||f.vy>-140){
+        AudioSys.pop();
+        for(let i=0;i<36;i++){
+          const a=i/36*TAU+rand(-0.06,0.06), sp=rand(110,270);
+          next.push({kind:'spark',x:f.x,y:f.y,px:f.x,py:f.y,
+            vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,life:rand(1.1,1.9),color:f.color});
+        }
+      } else next.push(f);
+    } else {
+      f.px=f.x; f.py=f.y;
+      f.vy+=150*dt; f.vx*=0.985; f.vy*=0.99;
+      f.x+=f.vx*dt; f.y+=f.vy*dt; f.life-=dt;
+      if(f.life>0) next.push(f);
+    }
+  }
+  S.fireworks=next;
+}
+function drawFireworks(){
+  ctx.lineCap='round';
+  for(const f of S.fireworks){
+    if(f.kind==='rocket'){
+      ctx.strokeStyle='rgba(255,220,150,0.8)'; ctx.lineWidth=2.5;
+      ctx.beginPath(); ctx.moveTo(f.x,f.y+16); ctx.lineTo(f.x,f.y); ctx.stroke();
+      ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(f.x,f.y,3,0,TAU); ctx.fill();
+    } else {
+      ctx.globalAlpha=clamp(f.life,0,1);
+      ctx.strokeStyle=f.color; ctx.lineWidth=3;
+      ctx.beginPath(); ctx.moveTo(f.x-f.vx*0.09,f.y-f.vy*0.09); ctx.lineTo(f.x,f.y); ctx.stroke();
+      ctx.fillStyle='#fff';
+      ctx.beginPath(); ctx.arc(f.x,f.y,2.2,0,TAU); ctx.fill();
+      ctx.globalAlpha=1;
+    }
+  }
+}
+function drawMenu(){
+  // title graphic only — no instruction dump (Erik). Scene stays visible.
+  ctx.fillStyle='rgba(7,13,36,0.28)'; ctx.fillRect(0,0,W,H);
+  // title lines hop in sequence, each with a little rotation wobble
+  const hop=i=>-Math.abs(Math.sin(S.t*2.6-i*0.55))*11;
+  const wob=i=>Math.sin(S.t*2.6-i*0.55)*0.012;
+  titleLine("SANTA'S",168+hop(0),58,-0.03+wob(0));
+  titleLine('HOLIDAY',238+hop(1),72,0.015+wob(1));
+  titleLine('BOWLING',312+hop(2),72,-0.015+wob(2));
+  drawHolly(66,150,-0.4);
+  sparkle(414,138,13,1); sparkle(388,176,8,0.8);
+  const pulse=1+Math.sin(S.t*3)*0.05;
+  ctx.save(); ctx.translate(W/2,452); ctx.scale(pulse,pulse);
+  ctx.fillStyle='#e03131'; roundRect(-96,-27,192,54,14); ctx.fill(); outline(3);
+  ctx.fillStyle='#fff'; ctx.font='900 22px system-ui'; ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText('TAP TO START',0,1);
+  ctx.restore();
+}
+function drawOver(){
+  const total=Math.round(S.scoreAnim.shown);
+  const perfect=scoreRolls(S.rolls).total===300;
+  const verdict = total>=200?'Santa is thrilled with you': total>=120?'Fine sledding, friend':
+                  total>=60?'Ho ho, not bad at all':'Rudolph will get you next time';
+  const playAgain=(y,fill)=>{
+    const pulse=1+Math.sin(S.t*3)*0.04;
+    ctx.save(); ctx.translate(W/2,y); ctx.scale(pulse,pulse);
+    ctx.fillStyle=fill; roundRect(-92,-25,184,50,25); ctx.fill(); outline(3);
+    ctx.fillStyle='#fff'; ctx.font=`700 20px ${SERIF}`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText('Play Again',0,1); ctx.restore(); };
+  // card/title pops in with a little overshoot
+  const k=Math.min(1,S.overT/0.45), e=1+2.70158*Math.pow(k-1,3)+1.70158*Math.pow(k-1,2);
+  if(perfect){
+    // the player's moment: fireworks, no signature
+    ctx.fillStyle='rgba(7,13,36,0.5)'; ctx.fillRect(0,0,W,H);
+    drawFireworks();
+    const hop=-Math.abs(Math.sin(S.t*2.6))*8;
+    titleLine('PERFECT',205+hop,64,-0.02);
+    titleLine('GAME!',278-hop*0.6,64,0.015);
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.save(); ctx.translate(W/2,408); ctx.scale(e,e);
+    ctx.font=`900 124px ${SERIF}`;
+    ctx.lineWidth=12; ctx.strokeStyle='#1b1230'; ctx.lineJoin='round';
+    ctx.strokeText(String(total),0,0);
+    const g=ctx.createLinearGradient(0,-62,0,62);
+    g.addColorStop(0,'#fff3c4'); g.addColorStop(0.55,'#ffd23f'); g.addColorStop(1,'#e09f00');
+    ctx.fillStyle=g; ctx.fillText(String(total),0,0);
+    ctx.restore();
+    ctx.font=`italic 700 30px ${SERIF}`; ctx.fillStyle='#ffe9a8';
+    ctx.fillText('Merry Christmas!',W/2,492);
+    ctx.font=`italic 18px ${SERIF}`; ctx.fillStyle='#d8f3dc';
+    ctx.fillText('Twelve strikes. The elves demand a recount.',W/2,530);
+    playAgain(592,'#2f9e44');
+    return;
+  }
+  // Concept B: a Christmas card, with love from Erik
+  ctx.fillStyle='rgba(7,13,36,0.45)'; ctx.fillRect(0,0,W,H);
+  ctx.save(); ctx.translate(W/2,362); ctx.scale(e,e); ctx.translate(-W/2,-362);
+  ctx.fillStyle='#fff8e7'; roundRect(50,138,380,448,22); ctx.fill(); outline(3);
+  ctx.strokeStyle='#c22626'; ctx.lineWidth=2; ctx.setLineDash([7,6]);
+  roundRect(64,152,352,420,16); ctx.stroke(); ctx.setLineDash([]);
+  drawHolly(84,176,-0.4,1,0.9); drawHolly(396,176,0.4,-1,0.9);
+  drawHolly(84,548,0.4,1,0.9); drawHolly(396,548,-0.4,-1,0.9);
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.font=`700 14px ${SERIF}`; ctx.fillStyle='#2f9e44';
+  ctx.fillText('W I T H  L O V E  F R O M  E R I K',W/2,200);
+  ctx.font=`italic 700 56px ${SERIF}`; ctx.fillStyle='#c22626';
+  ctx.fillText('Merry',W/2,258);
+  ctx.fillText('Christmas',W/2,320);
+  ctx.strokeStyle='#d4a017'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.moveTo(140,356); ctx.lineTo(222,356);
+  ctx.moveTo(258,356); ctx.lineTo(340,356); ctx.stroke();
+  sparkle(240,356,9,1);
+  ctx.font=`700 14px ${SERIF}`; ctx.fillStyle='#8a6d1a';
+  ctx.fillText('Y O U R   S C O R E',W/2,390);
+  ctx.font=`900 80px ${SERIF}`; ctx.fillStyle='#1b1230';
+  ctx.fillText(String(total),W/2,458);
+  ctx.font=`italic 19px ${SERIF}`; ctx.fillStyle='#5a4a2a';
+  ctx.fillText(verdict,W/2,520);
+  ctx.restore();
+  playAgain(640,'#c22626');
+}
+function drawBanner(){
+  if(!S.banner) return;
+  const b=S.banner, k=Math.min(1,b.t*4);
+  const sc=0.5+0.5*k + (b.t>1.2? (b.t-1.2)*2:0);
+  ctx.save(); ctx.translate(W/2,180); ctx.scale(sc,sc);
+  ctx.globalAlpha=k*(b.t>1.3? Math.max(0,(1.6-b.t)/0.3):1);
+  ctx.font='bold 40px system-ui'; ctx.textAlign='center';
+  ctx.fillStyle=b.color;
+  ctx.fillText(b.text,0,0);
+  ctx.globalAlpha=1;
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- render
+function render(){
+  ctx.save(); ctx.scale(DPR,DPR);
+  drawScene();
+  drawReindeer(); drawSnowman();
+  // elves: draw far ones first (painter's order by z desc → near last)
+  const sorted=[...S.elves].sort((a,b)=>b.z-a.z);
+  for(const e of sorted) drawElf(e);
+  drawBall();
+  drawSanta();
+  drawParticles();
+  drawBanner();
+  drawScorecard();
+  drawSnowFront();
+  if(S.mode==='menu') drawMenu();
+  else if(S.mode==='over') drawOver();
+  ctx.restore();
+}
+
+// ---------------------------------------------------------------- test hook
+window.__elf={
+  scoreRolls, frameScores, S, DT,
+  start:newGame,
+  throwBall(power=S.power){ S.power=power; throwBall(); },
+  update, render,
+  get mode(){return S.mode;},
+  update_and_render(dt){ update(dt); }
+};
+
+// boot: menu state with a rack visible
+resetRack(null);
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>

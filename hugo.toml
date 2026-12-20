@@ -1,0 +1,41 @@
+baseURL = 'https://dopagaki.party/'
+locale = 'en-us'
+title = "dopagaki.party"
+
+enableRobotsTXT = true
+summaryLength = 1
+
+ignoreLogs = ['warning-goldmark-raw-html']
+
+[markup.goldmark.renderer]
+unsafe = true
+
+[params]
+  description = "Estonian in Japan. Browser games, hard-hitting essays and fluff notes, in one old-style blog that works on your phone."
+  author = "dopagaki"
+  # Colour scheme name from data/themes.yaml.
+  colorScheme = 'light-pink'
+  homeTitle = "dopagaki.party — games, essays and notes by Erik"
+  favicon = "pfp2.png"
+  # How post dates are shown. This is a Go reference-date layout:
+  # write the date 2 Jan 2006 the way you want every date to look.
+  # Examples: '2006-01-02', 'January 2, 2006', '2 Jan 2006 15:04'.
+  dateFormat = '2 Jan 2006'
+  # Text of the button under each post summary. Optional;
+  # delete the line and it defaults to "Read more".
+  readMoreText = "Read more"
+
+# Homepage posts per page (Hugo's own setting, not a theme param).
+[pagination]
+  pagerSize = 10  # what the homepage actually showed before; the old posts-per-page param was silently ignored
+
+# Categories are the lanes: every post is exactly one of
+# essays / projects / notes, and that sets its kicker and
+# title size. Tags are freeform topics, as many as you like.
+[taxonomies]
+  category = 'categories'
+  tag = 'tags'
+
+[caches]
+  [caches.images]
+    dir = ':cacheDir/images'

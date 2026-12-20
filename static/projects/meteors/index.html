@@ -1,0 +1,899 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Meteors</title>
+    <style>
+        html, body { margin: 0; padding: 0; overflow: hidden; background: #000; height: 100%; }
+        body { position: relative; }
+        canvas { display: block; }
+        #visibleCanvas, #fallbackCanvas {
+            position: absolute; top: 0; left: 0;
+        }
+        #fallbackCanvas { display: none; }
+        #hud {
+            position: absolute; top: 0; left: 0; pointer-events: none;
+            color: #fff; font-family: monospace; font-size: 18px;
+            padding: 10px; text-shadow: 0 0 4px #000; white-space: pre;
+        }
+        #touch-controls {
+            position: absolute; bottom: 12px; left: 0; right: 0;
+            display: flex; justify-content: space-around;
+            pointer-events: none;
+        }
+        .touch-btn {
+            width: 64px; height: 64px; border-radius: 50%;
+            background: rgba(255,255,255,0.15); border: 2px solid #fff;
+            pointer-events: auto; display: flex; align-items: center;
+            justify-content: center; color: #fff; font-family: sans-serif;
+            font-size: 24px; user-select: none; -webkit-user-select: none;
+            touch-action: none;
+        }
+        .touch-btn:active { background: rgba(255,255,255,0.35); }
+        #mute-btn {
+            position: absolute; top: 10px; right: 10px; width: 44px; height: 44px;
+            border-radius: 50%; background: rgba(255,255,255,0.15);
+            border: 2px solid #fff; pointer-events: auto; display: flex;
+            align-items: center; justify-content: center; color: #fff;
+            font-family: sans-serif; font-size: 20px;
+            user-select: none; -webkit-user-select: none; touch-action: none;
+        }
+        #shader-btn {
+            position: absolute; top: 10px; right: 62px; width: 44px; height: 44px;
+            border-radius: 50%; background: rgba(255,255,255,0.15);
+            border: 2px solid #fff; pointer-events: auto; display: flex;
+            align-items: center; justify-content: center; color: #fff;
+            font-family: sans-serif; font-size: 12px;
+            user-select: none; -webkit-user-select: none; touch-action: none;
+        }
+        /* Only show round touch buttons on coarse pointers (touch devices) */
+        @media (pointer: fine) {
+            #touch-controls, #mute-btn, #shader-btn { display: none; }
+        }
+    </style>
+</head>
+<body>
+    <canvas id="visibleCanvas"></canvas>
+    <canvas id="fallbackCanvas"></canvas>
+    <canvas id="sceneCanvas" style="display:none;"></canvas>
+    <div id="touch-controls">
+        <div class="touch-btn" id="left-btn">&#8592;</div>
+        <div class="touch-btn" id="thrust-btn">&#8593;</div>
+        <div class="touch-btn" id="right-btn">&#8594;</div>
+        <div class="touch-btn" id="fire-btn">&#10033;</div>
+    </div>
+    <div id="mute-btn">&#128263;</div>
+    <div id="shader-btn">FX</div>
+    <script>
+'use strict';
+// METEORS GAME
+// Self-contained HTML5 Canvas + WebGL shader game with WebAudio.
+// Controls: Arrow/WASD move, Space shoot, P pause, Enter start/restart,
+// G toggle shader, M mute. Touch buttons for mobile.
+
+const CONFIG = {
+  shipSize: 16,            // radius in px (logical)
+  shipInvulnTime: 2.0,     // seconds
+  bulletSpeed: 420,        // px/sec
+  bulletLife: 1.2,         // seconds
+  bulletRadius: 2,
+  maxBullets: 5,
+  fireRate: 6,             // shots per second
+  thrustAccel: 260,        // px/sec^2
+  turnSpeed: 200,          // deg/sec
+  frictionHalfLife: 0.9,   // seconds for velocity halving
+  maxSpeed: 380,           // px/sec
+  meteorRadii: [42, 22, 11],
+  meteorMinSpeed: 55,
+  meteorMaxSpeed: 130,
+  meteorSpinMin: 40,     // deg/sec
+  meteorSpinMax: 140,
+  points: [20, 50, 100],   // small(2) worth most -> index by size index reversed below
+  initialLives: 3,
+  initialMeteors: 4,
+  levelExtra: 2,
+  spawnSafeRadius: 130
+};
+// points indexed by meteor size index (0=big). Smaller meteors worth more.
+const POINTS = [20, 50, 100];
+
+// LOGICAL (CSS-pixel) dimensions used for ALL game logic & rendering.
+const size = { W: window.innerWidth, H: window.innerHeight, dpr: 1 };
+
+const state = {
+  score: 0, bestScore: 0, lives: CONFIG.initialLives, level: 1,
+  meteors: [], bullets: [],
+  ship: null,
+  paused: false, started: false, gameOver: false,
+  time: 0,               // seconds, always advances for shader/attract
+  lastUpdate: 0,
+  fireCooldown: 0,
+  audioCtx: null, muted: false,
+  shaderEnabled: true, glOk: false,
+  // canvases
+  visibleCanvas: null, fallbackCanvas: null, sceneCanvas: null,
+  visibleCtx: null, fallbackCtx: null, sceneCtx: null,
+  gl: null, program: null, locs: {},
+  texSize: { w: 0, h: 0 }
+};
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+
+// ---------------------------------------------------------------- canvases
+function setupCanvases() {
+  state.visibleCanvas = document.getElementById('visibleCanvas');
+  state.fallbackCanvas = document.getElementById('fallbackCanvas');
+  state.sceneCanvas = document.getElementById('sceneCanvas');
+  state.fallbackCtx = state.fallbackCanvas.getContext('2d');
+  state.sceneCtx = state.sceneCanvas.getContext('2d');
+  resize();
+  window.addEventListener('resize', resize);
+  initWebGL();
+}
+
+function resize() {
+  size.W = window.innerWidth;
+  size.H = window.innerHeight;
+  size.dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.round(size.W * size.dpr);
+  const h = Math.round(size.H * size.dpr);
+
+  for (const c of [state.visibleCanvas, state.fallbackCanvas, state.sceneCanvas]) {
+    c.width = w; c.height = h;
+    c.style.width = size.W + 'px';
+    c.style.height = size.H + 'px';
+  }
+  // Reset transform then scale once: all drawing uses logical CSS pixels.
+  state.sceneCtx.setTransform(size.dpr, 0, 0, size.dpr, 0, 0);
+  state.fallbackCtx.setTransform(size.dpr, 0, 0, size.dpr, 0, 0);
+
+  if (state.gl) {
+    state.gl.viewport(0, 0, w, h);
+    state.texSize.w = 0; // force texture realloc
+  }
+}
+
+// ---------------------------------------------------------------- audio
+function initAudio() {
+  if (state.audioCtx) return;
+  try {
+    state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  } catch (e) { state.audioCtx = null; }
+}
+
+// Classic iOS unlock trick: play a 1-sample silent buffer through the
+// destination inside the user-gesture handler.
+let unlockedOnce = false;
+function unlockWithSilentBuffer(ctx) {
+  try {
+    const buf = ctx.createBuffer(1, 1, 22050);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    src.start(0);
+  } catch (e) { /* older Safari: ignore */ }
+}
+
+function resumeAudio() {
+  initAudio();
+  const ctx = state.audioCtx;
+  if (!ctx) return;
+  // 'suspended' (before first gesture) and 'interrupted' (iOS calls/Siri)
+  if (ctx.state === 'suspended' || ctx.state === 'interrupted') {
+    const p = ctx.resume();
+    if (p && p.catch) p.catch(() => {}); // rejection caught silently
+    // Re-base currentTime-dependent scheduling AFTER resume resolves so
+    // notes scheduled while suspended do not bunch up.
+    if (p && p.then) p.then(() => { state.audioReady = ctx.state === 'running'; });
+  }
+  if (!unlockedOnce) {
+    unlockedOnce = true;
+    unlockWithSilentBuffer(ctx);
+  }
+}
+
+// Resume when the page becomes visible again (tab switch, screen lock).
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    initAudio();
+    const ctx = state.audioCtx;
+    if (ctx && (ctx.state === 'suspended' || ctx.state === 'interrupted')) {
+      const p = ctx.resume();
+      if (p && p.catch) p.catch(() => {});
+    }
+  }
+});
+
+function playSound(freq, duration, type, vol) {
+  if (state.muted || !state.audioCtx || state.audioCtx.state !== 'running') return;
+  const t = state.audioCtx.currentTime;
+  const osc = state.audioCtx.createOscillator();
+  const gain = state.audioCtx.createGain();
+  osc.type = type || 'sine';
+  osc.frequency.setValueAtTime(freq, t);
+  gain.gain.setValueAtTime(vol || 0.12, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + duration);
+  osc.connect(gain); gain.connect(state.audioCtx.destination);
+  osc.start(t); osc.stop(t + duration);
+}
+
+const SFX = {
+  shoot()  { playSound(880, 0.08, 'square', 0.08); },
+  hit()    { playSound(220, 0.25, 'sawtooth', 0.12); },
+  boom()   { playSound(70, 0.4, 'triangle', 0.18); },
+  extra()  { playSound(440, 0.12, 'sine', 0.1); },
+  thrust() { playSound(110, 0.1, 'sawtooth', 0.05); }
+};
+
+// ---------------------------------------------------------------- input
+const keys = { up: false, down: false, left: false, right: false, space: false };
+
+function setupInput() {
+  const KEYMAP = {
+    ArrowUp: 'up', KeyW: 'up',
+    ArrowDown: 'down', KeyS: 'down',
+    ArrowLeft: 'left', KeyA: 'left',
+    ArrowRight: 'right', KeyD: 'right',
+    Space: 'space'
+  };
+  window.addEventListener('keydown', e => {
+    if (KEYMAP[e.code]) keys[KEYMAP[e.code]] = true;
+    if (e.code === 'KeyP') togglePause();
+    if (e.code === 'KeyG') toggleShader();
+    if (e.code === 'KeyM') toggleMute();
+    if (e.code === 'Enter' || e.code === 'NumpadEnter') {
+      if (!state.started || state.gameOver) startGame();
+      else if (state.paused) state.paused = false;
+    }
+    // any key resumes audio (gesture requirement)
+    resumeAudio();
+    if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) {
+      e.preventDefault();
+    }
+  });
+  window.addEventListener('keyup', e => {
+    if (KEYMAP[e.code]) keys[KEYMAP[e.code]] = false;
+  });
+
+  // Pointer events for touch buttons (multi-touch via setPointerCapture)
+  function bindHold(el, key, onTap) {
+    el.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      el.setPointerCapture(e.pointerId);
+      if (key) keys[key] = true;
+      if (onTap) onTap();
+      resumeAudio();
+      firstGestureStart();
+    });
+    // touchend unlocks most reliably on iOS Safari
+    el.addEventListener('touchend', e => { e.preventDefault(); resumeAudio(); });
+    const release = e => { keys[key] = false; };
+    el.addEventListener('pointerup', release);
+    el.addEventListener('pointercancel', release);
+    el.addEventListener('pointerleave', release);
+    el.addEventListener('pointerdown', e => e.preventDefault());
+  }
+  bindHold(document.getElementById('left-btn'), 'left');
+  bindHold(document.getElementById('right-btn'), 'right');
+  bindHold(document.getElementById('thrust-btn'), 'up');
+  bindHold(document.getElementById('fire-btn'), 'space');
+  bindHold(document.getElementById('mute-btn'), null, toggleMute);
+  bindHold(document.getElementById('shader-btn'), null, toggleShader);
+
+  // Canvas tap = start / audio unlock. Use window so it works for clicks too.
+  window.addEventListener('pointerdown', e => {
+    resumeAudio();
+    firstGestureStart();
+  });
+  // touchend AND click too: iOS Safari unlocks most reliably there
+  window.addEventListener('touchend', e => {
+    resumeAudio();
+    firstGestureStart();
+  });
+  window.addEventListener('click', e => {
+    resumeAudio();
+    firstGestureStart();
+  });
+  window.addEventListener('contextmenu', e => e.preventDefault());
+  document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+  window.addEventListener('blur', () => {
+    for (const k in keys) keys[k] = false;
+  });
+}
+
+let gestureDone = false;
+function firstGestureStart() {
+  if (!gestureDone) { gestureDone = true; resumeAudio(); }
+  // Start whenever not playing (or game over); no-op mid-game so touch
+  // buttons never accidentally restart the game.
+  if (!state.started || state.gameOver) startGame();
+}
+
+function toggleShader() { state.shaderEnabled = !state.shaderEnabled; }
+
+function togglePause() {
+  if (!state.started || state.gameOver) return;
+  state.paused = !state.paused;
+}
+
+function toggleMute() {
+  state.muted = !state.muted;
+  document.getElementById('mute-btn').innerHTML = state.muted ? '&#128266;' : '&#128263;';
+}
+
+// ---------------------------------------------------------------- ship
+function makeShip() {
+  return {
+    x: size.W / 2, y: size.H / 2,
+    velX: 0, velY: 0,
+    // -90deg = pointing UP on screen (canvas +angle is clockwise from +x)
+    angle: -90,
+    invulnUntil: 0, size: CONFIG.shipSize
+  };
+}
+
+function shoot() {
+  if (state.bullets.length >= CONFIG.maxBullets) return;
+  const s = state.ship;
+  const rad = s.angle * Math.PI / 180;
+  const nx = Math.cos(rad), ny = Math.sin(rad);
+  state.bullets.push({
+    x: s.x + nx * (s.size + 4),
+    y: s.y + ny * (s.size + 4),
+    velX: nx * CONFIG.bulletSpeed + s.velX * 0.3,
+    velY: ny * CONFIG.bulletSpeed + s.velY * 0.3,
+    life: CONFIG.bulletLife,
+    size: CONFIG.bulletRadius
+  });
+  SFX.shoot();
+}
+
+// ---------------------------------------------------------------- meteors
+function generateShape(radius) {
+  const pts = [];
+  const sides = 9;
+  for (let i = 0; i < sides; i++) {
+    const a = (i / sides) * Math.PI * 2;
+    const r = radius * rand(0.75, 1.25);
+    pts.push(Math.cos(a) * r, Math.sin(a) * r);
+  }
+  return pts;
+}
+
+function makeMeteor(x, y, sizeIdx, headingDeg, speed) {
+  return {
+    x, y,
+    heading: headingDeg,           // direction of travel (deg)
+    speed: speed,                  // px/sec
+    rotationAngle: rand(0, 360),   // visual spin, independent of heading
+    spin: rand(CONFIG.meteorSpinMin, CONFIG.meteorSpinMax) * (Math.random() < 0.5 ? -1 : 1),
+    sizeIdx,
+    radius: CONFIG.meteorRadii[sizeIdx],
+    shape: generateShape(CONFIG.meteorRadii[sizeIdx])
+  };
+}
+
+function spawnMeteor(sizeIdx) {
+  sizeIdx = sizeIdx || 0;
+  const radius = CONFIG.meteorRadii[sizeIdx];
+  // Spawn on an edge, at least spawnSafeRadius away from the ship.
+  let x, y, tries = 0;
+  do {
+    const side = Math.floor(Math.random() * 4);
+    const speed = rand(CONFIG.meteorMinSpeed, CONFIG.meteorMaxSpeed);
+    if (side === 0) { x = radius; y = rand(0, size.H); }
+    else if (side === 1) { x = size.W - radius; y = rand(0, size.H); }
+    else if (side === 2) { x = rand(0, size.W); y = radius; }
+    else { x = rand(0, size.W); y = size.H - radius; }
+    tries++;
+  } while (dist2(x, y, state.ship.x, state.ship.y) < CONFIG.spawnSafeRadius * CONFIG.spawnSafeRadius && tries < 30);
+  // Head away from ship generally
+  const heading = Math.atan2(size.H / 2 - y, size.W / 2 - x) + rand(-0.8, 0.8);
+  state.meteors.push(makeMeteor(x, y, sizeIdx, heading * 180 / Math.PI, 0));
+  const a = state.meteors[state.meteors.length - 1];
+  a.speed = rand(CONFIG.meteorMinSpeed, CONFIG.meteorMaxSpeed);
+}
+
+function splitMeteor(ast) {
+  const idx = state.meteors.indexOf(ast);
+  if (idx !== -1) state.meteors.splice(idx, 1);
+  if (ast.sizeIdx >= CONFIG.meteorRadii.length - 1) return; // smallest -> gone
+
+  const childIdx = ast.sizeIdx + 1;
+  const childSpeed = Math.max(ast.speed * 1.35, 70); // children faster than parent
+  // Split perpendicular-ish to parent heading; heading stays in degrees.
+  const spread = rand(20, 40);
+  state.meteors.push(makeMeteor(ast.x, ast.y, childIdx, ast.heading + spread, childSpeed));
+  state.meteors.push(makeMeteor(ast.x, ast.y, childIdx, ast.heading - spread, childSpeed));
+}
+
+// ---------------------------------------------------------------- game flow
+function startGame() {
+  state.score = 0;
+  state.lives = CONFIG.initialLives;
+  state.level = 1;
+  state.meteors = [];
+  state.bullets = [];
+  state.ship = makeShip();
+  state.paused = false;
+  state.started = true;
+  state.gameOver = false;
+  spawnLevel();
+}
+
+function spawnLevel() {
+  for (let i = 0; i < CONFIG.initialMeteors + (state.level - 1) * CONFIG.levelExtra; i++) {
+    spawnMeteor(0);
+  }
+}
+
+function gameOver() {
+  state.gameOver = true;
+  state.bullets = [];
+  SFX.boom();
+}
+
+function resetShip() {
+  const s = makeShip();
+  s.invulnUntil = state.time + CONFIG.shipInvulnTime; // so no instant re-collide
+  state.ship = s;
+}
+
+function dist2(ax, ay, bx, by) {
+  const dx = ax - bx, dy = ay - by;
+  return dx * dx + dy * dy;
+}
+
+// ---------------------------------------------------------------- update
+function wrapPosition(obj) {
+  const m = obj.radius !== undefined ? obj.radius : 10;
+  const W = size.W, H = size.H;
+  if (obj.x < -m) obj.x = W + m;
+  else if (obj.x > W + m) obj.x = -m;
+  if (obj.y < -m) obj.y = H + m;
+  else if (obj.y > H + m) obj.y = -m;
+}
+
+function update(dt) {
+  state.time += dt;
+
+  // Thrust sound throttle
+  updateThrustSound(dt);
+
+  if (!state.started || state.paused || state.gameOver) return;
+
+  let s = state.ship;
+
+  // Rotation
+  if (keys.left) s.angle -= CONFIG.turnSpeed * dt;
+  if (keys.right) s.angle += CONFIG.turnSpeed * dt;
+
+  // Thrust
+  if (keys.up) {
+    const rad = s.angle * Math.PI / 180;
+    s.velX += Math.cos(rad) * CONFIG.thrustAccel * dt;
+    s.velY += Math.sin(rad) * CONFIG.thrustAccel * dt;
+    const sp = Math.hypot(s.velX, s.velY);
+    if (sp > CONFIG.maxSpeed) {
+      s.velX *= CONFIG.maxSpeed / sp;
+      s.velY *= CONFIG.maxSpeed / sp;
+    }
+  }
+
+  // Friction: exponential decay, frame-rate independent
+  const fr = Math.pow(0.5, dt / CONFIG.frictionHalfLife);
+  s.velX *= fr; s.velY *= fr;
+
+  s.x += s.velX * dt;
+  s.y += s.velY * dt;
+  wrapPosition(s);
+
+  // Shooting with fire rate limit
+  state.fireCooldown -= dt;
+  if (keys.space && state.fireCooldown <= 0) {
+    shoot();
+    state.fireCooldown = 1 / CONFIG.fireRate;
+  }
+
+  // Bullets
+  for (let i = state.bullets.length - 1; i >= 0; i--) {
+    const b = state.bullets[i];
+    b.x += b.velX * dt;
+    b.y += b.velY * dt;
+    b.life -= dt;
+    wrapPosition(b);
+    if (b.life <= 0) state.bullets.splice(i, 1);
+  }
+
+  // Meteors
+  for (let i = state.meteors.length - 1; i >= 0; i--) {
+    const a = state.meteors[i];
+    const rad = a.heading * Math.PI / 180;
+    a.x += Math.cos(rad) * a.speed * dt;
+    a.y += Math.sin(rad) * a.speed * dt;
+    a.rotationAngle += a.spin * dt; // visual spin, separate from heading
+    wrapPosition(a);
+  }
+
+  // Bullet vs meteor
+  outer:
+  for (let i = state.meteors.length - 1; i >= 0; i--) {
+    const a = state.meteors[i];
+    for (let j = state.bullets.length - 1; j >= 0; j--) {
+      const b = state.bullets[j];
+      const rr = a.radius + b.size;
+      if (dist2(a.x, a.y, b.x, b.y) < rr * rr) {
+        state.bullets.splice(j, 1);
+        state.score += POINTS[a.sizeIdx];
+        if (state.score > state.bestScore) state.bestScore = state.score;
+        splitMeteor(a);
+        SFX.hit();
+        continue outer;
+      }
+    }
+    // Ship vs meteor
+    if (state.time > s.invulnUntil) {
+      const rr = a.radius + s.size;
+      if (dist2(a.x, a.y, s.x, s.y) < rr * rr) {
+        state.lives--;
+        SFX.boom();
+        splitMeteor(a); // splits (removing parent) OR vanishes; no pre-splice
+        if (state.lives <= 0) gameOver();
+        else { resetShip(); s = state.ship; }
+      }
+    }
+  }
+
+  // Level clear
+  if (state.meteors.length === 0) {
+    state.level++;
+    spawnLevel();
+  }
+}
+
+// thrust loop sound throttle
+let thrustTimer = 0;
+function updateThrustSound(dt) {
+  if (state.started && !state.paused && !state.gameOver && keys.up) {
+    thrustTimer -= dt;
+    if (thrustTimer <= 0) {
+      SFX.thrust();
+      thrustTimer = 0.09;
+    }
+  } else {
+    thrustTimer = 0;
+  }
+}
+
+// ---------------------------------------------------------------- render
+function render() {
+  const ctx = state.sceneCtx;
+  const W = size.W, H = size.H;
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, W, H);
+
+  // Meteors
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1.5;
+  for (const a of state.meteors) {
+    ctx.save();
+    ctx.translate(a.x, a.y);
+    ctx.rotate(a.rotationAngle * Math.PI / 180);
+    ctx.beginPath();
+    ctx.moveTo(a.shape[0], a.shape[1]);
+    for (let i = 2; i < a.shape.length; i += 2) ctx.lineTo(a.shape[i], a.shape[i + 1]);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Bullets
+  ctx.fillStyle = '#fff';
+  for (const b of state.bullets) {
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Ship
+  const s = state.ship;
+  if (s && (state.started && !state.gameOver)) {
+    ctx.save();
+    ctx.translate(s.x, s.y);
+    ctx.rotate(s.angle * Math.PI / 180);
+    if (state.time < s.invulnUntil && Math.floor(state.time * 6) % 2 === 0) {
+      ctx.globalAlpha = 0.4;
+    }
+    const r = s.size;
+    // Nose points +x after rotation (angle -90 => pointing up)
+    ctx.beginPath();
+    ctx.moveTo(r, 0);
+    ctx.lineTo(-r * 0.7, r * 0.6);
+    ctx.lineTo(-r * 0.4, 0);
+    ctx.lineTo(-r * 0.7, -r * 0.6);
+    ctx.closePath();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    if (keys.up && state.started && !state.paused && !state.gameOver) {
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.4, 0);
+      ctx.lineTo(-r * (1.0 + Math.random() * 0.5), 0);
+      ctx.strokeStyle = '#fa0';
+      ctx.stroke();
+    }
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+
+  // HUD on scene canvas (gets shader effects too)
+  ctx.fillStyle = '#fff';
+  ctx.font = '16px monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText('SCORE ' + state.score, 14, 24);
+  ctx.fillText('BEST ' + state.bestScore, 14, 44);
+  ctx.fillText('LEVEL ' + state.level, 14, 64);
+  ctx.fillText('LIVES ' + state.lives, 14, 84);
+
+  // Center messages
+  ctx.textAlign = 'center';
+  if (!state.started) {
+    ctx.font = 'bold 34px monospace';
+    ctx.fillText('METEORS', W / 2, H / 2 - 40);
+    ctx.font = '16px monospace';
+    ctx.fillText('Press ENTER / tap to start', W / 2, H / 2 + 4);
+    ctx.fillText('Arrows/WASD move - Space shoot - P pause - G shader', W / 2, H / 2 + 28);
+  } else if (state.gameOver) {
+    ctx.font = 'bold 30px monospace';
+    ctx.fillText('GAME OVER', W / 2, H / 2 - 20);
+    ctx.font = '16px monospace';
+    ctx.fillText('Press ENTER / tap to restart', W / 2, H / 2 + 10);
+  } else if (state.paused) {
+    ctx.font = 'bold 26px monospace';
+    ctx.fillText('PAUSED', W / 2, H / 2);
+  }
+  ctx.textAlign = 'left';
+}
+
+// ---------------------------------------------------------------- WebGL
+let glBuffers = null;
+function initWebGL() {
+  let gl = null;
+  try {
+    gl = state.visibleCanvas.getContext('webgl', { alpha: false })
+      || state.visibleCanvas.getContext('experimental-webgl');
+  } catch (e) { gl = null; }
+  state.gl = gl;
+  state.glOk = !!gl;
+  if (!gl) return; // fallback 2D path will be used
+
+  const vs = `
+    attribute vec2 a_position;
+    attribute vec2 a_texCoord;
+    varying vec2 v_texCoord;
+    void main() {
+      gl_Position = vec4(a_position, 0.0, 1.0);
+      v_texCoord = a_texCoord;
+    }`;
+
+  const fs = `
+    precision mediump float;
+    varying vec2 v_texCoord;
+    uniform sampler2D u_texture;
+    uniform float u_time;
+    uniform float u_intensity;
+    uniform vec2 u_resolution;
+
+    vec3 hueShift(vec3 c, float h) {
+      // simple hue rotation via channel mixing
+      float a = h * 6.28318;
+      vec3 p = vec3(0.57735);
+      float cs = cos(a), sn = sin(a);
+      mat3 m = mat3(
+        0.299 + 0.701*cs + 0.168*sn, 0.587 - 0.587*cs + 0.330*sn, 0.114 - 0.114*cs - 0.497*sn,
+        0.299 - 0.299*cs - 0.328*sn, 0.587 + 0.413*cs + 0.035*sn, 0.114 - 0.114*cs + 0.292*sn,
+        0.299 - 0.300*cs + 1.250*sn, 0.587 - 0.588*cs - 1.050*sn, 0.114 + 0.886*cs - 0.203*sn
+      );
+      return m * c;
+    }
+
+    void main() {
+      // v_texCoord.y is 0 at bottom (GL); canvas row 0 is top -> flip handled
+      // by passing flipped texCoords, so uv here matches screen orientation.
+      vec2 uv = v_texCoord;
+      float I = u_intensity;
+
+      // gentle sinusoidal warp scaled by intensity
+      vec2 warp = vec2(
+        sin(uv.y * 12.0 + u_time * 2.0),
+        cos(uv.x * 12.0 + u_time * 1.7)
+      ) * 0.006 * I;
+      vec2 wuv = uv + warp;
+
+      // chromatic aberration scaled by intensity
+      float ab = 0.004 * I;
+      vec3 col;
+      col.r = texture2D(u_texture, wuv + vec2(ab, 0.0)).r;
+      col.g = texture2D(u_texture, wuv).g;
+      col.b = texture2D(u_texture, wuv - vec2(ab, 0.0)).b;
+
+      // trail-ish echo (decayed sample offset), only when intensity > 0
+      vec3 echo = texture2D(u_texture, wuv - vec2(0.0, 0.004 * I)).rgb;
+      float lum = max(max(col.r, col.g), col.b);
+      col = mix(col, echo, 0.35 * I * smoothstep(0.05, 0.4, lum));
+
+      // groovy hue on bright pixels only; black stays near black
+      vec3 hued = hueShift(col, u_time * 0.15 + I * 0.5);
+      float mask = smoothstep(0.04, 0.25, lum);
+      col = mix(col, hued, mask * I);
+
+      // vignette pulse
+      vec2 d = uv - 0.5;
+      float vig = 1.0 - dot(d, d) * (0.6 + 0.4 * I) * (0.8 + 0.2 * sin(u_time * 2.0));
+      col *= vig;
+
+      // intensity 0 => near identity
+      col = mix(texture2D(u_texture, uv).rgb, col, I);
+
+      gl_FragColor = vec4(col, 1.0);
+    }`;
+
+  function compile(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      console.error('Shader compile error:', gl.getShaderInfoLog(sh));
+      gl.deleteShader(sh);
+      return null;
+    }
+    return sh;
+  }
+
+  const vsh = compile(gl.VERTEX_SHADER, vs);
+  const fsh = compile(gl.FRAGMENT_SHADER, fs);
+  if (!vsh || !fsh) { state.glOk = false; return; }
+
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vsh);
+  gl.attachShader(prog, fsh);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    console.error('Link error:', gl.getProgramInfoLog(prog));
+    state.glOk = false;
+    return;
+  }
+  state.program = prog;
+  gl.useProgram(prog);
+
+  // Cache locations ONCE
+  state.locs = {
+    a_position: gl.getAttribLocation(prog, 'a_position'),
+    a_texCoord: gl.getAttribLocation(prog, 'a_texCoord'),
+    u_texture: gl.getUniformLocation(prog, 'u_texture'),
+    u_time: gl.getUniformLocation(prog, 'u_time'),
+    u_intensity: gl.getUniformLocation(prog, 'u_intensity'),
+    u_resolution: gl.getUniformLocation(prog, 'u_resolution')
+  };
+
+  // Fullscreen quad: positions + texCoords with Y flipped so canvas top
+  // maps to top of screen (canvas textures upload top row first).
+  const pos = new Float32Array([-1,-1, 1,-1, -1,1, 1,1]);
+  // v = 0 for y=-1 (bottom of screen) should sample canvas BOTTOM -> texcoord v=1
+  const uv = new Float32Array([0,1, 1,1, 0,0, 1,0]);
+  const idx = new Uint16Array([0,1,2, 2,1,3]);
+
+  function buf(target, data) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(target, b);
+    gl.bufferData(target, data, gl.STATIC_DRAW);
+    return b;
+  }
+  glBuffers = {
+    pos: buf(gl.ARRAY_BUFFER, pos),
+    uv: buf(gl.ARRAY_BUFFER, uv),
+    idx: buf(gl.ELEMENT_ARRAY_BUFFER, idx)
+  };
+
+  // Texture (allocated on first present / resize)
+  state.tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, state.tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.uniform1i(state.locs.u_texture, 0);
+}
+
+function present() {
+  const useGL = state.glOk && state.shaderEnabled;
+  // Swap which canvas is visible so the 2D path never needs a WebGL ctx
+  // (and vice versa).
+  state.visibleCanvas.style.display = useGL ? 'block' : 'none';
+  state.fallbackCanvas.style.display = useGL ? 'none' : 'block';
+  if (useGL) {
+    const gl = state.gl;
+    const w = state.visibleCanvas.width, h = state.visibleCanvas.height;
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(state.program);
+
+    // upload scene canvas
+    gl.bindTexture(gl.TEXTURE_2D, state.tex);
+    if (state.texSize.w !== w || state.texSize.h !== h) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, state.sceneCanvas);
+      state.texSize.w = w; state.texSize.h = h;
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, state.sceneCanvas);
+    }
+
+    // intensity from game progress (time in seconds now)
+    const inten = Math.min(1.0,
+      Math.min(state.time / 120, 1) * 0.2 +
+      Math.min(state.level / 10, 1) * 0.5 +
+      Math.min(state.score / 5000, 1) * 0.3);
+
+    gl.uniform1f(state.locs.u_time, state.time % 3600);
+    gl.uniform1f(state.locs.u_intensity, inten);
+    gl.uniform2f(state.locs.u_resolution, w, h);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, glBuffers.pos);
+    gl.enableVertexAttribArray(state.locs.a_position);
+    gl.vertexAttribPointer(state.locs.a_position, 2, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, glBuffers.uv);
+    gl.enableVertexAttribArray(state.locs.a_texCoord);
+    gl.vertexAttribPointer(state.locs.a_texCoord, 2, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, glBuffers.idx);
+    gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+  } else {
+    // 2D fallback: blit scene canvas onto fallback canvas at device pixels
+    const ctx = state.fallbackCtx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(state.sceneCanvas, 0, 0);
+  }
+}
+
+// ---------------------------------------------------------------- main loop
+function gameLoop(ts) {
+  let dt = (ts - state.lastUpdate) / 1000; // seconds
+  state.lastUpdate = ts;
+  if (dt > 0.033) dt = 0.033; // cap
+  if (dt < 0) dt = 0;
+
+  update(dt);
+  render();
+  present();
+  requestAnimationFrame(gameLoop);
+}
+
+// ---------------------------------------------------------------- init
+function init() {
+  setupCanvases();
+  setupInput();
+  state.ship = makeShip();
+  state.lastUpdate = performance.now();
+  requestAnimationFrame(gameLoop);
+}
+
+// ---------------------------------------------------------------- test hooks
+window.__meteors = {
+  getState: () => ({
+    score: state.score, bestScore: state.bestScore, lives: state.lives,
+    level: state.level, meteors: state.meteors, bullets: state.bullets,
+    ship: state.ship, paused: state.paused, started: state.started,
+    gameOver: state.gameOver, time: state.time,
+    shaderEnabled: state.shaderEnabled, glOk: state.glOk,
+    width: size.W, height: size.H
+  }),
+  startGame: () => startGame(),
+  splitMeteor: (a) => splitMeteor(a),
+  wrapPosition: (o) => wrapPosition(o),
+  toggleShader: () => toggleShader(),
+  spawnMeteor: (i) => spawnMeteor(i),
+  CONFIG, state, keys
+};
+
+init();
+</script>
+</body>
+</html>
